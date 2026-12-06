@@ -5,16 +5,20 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it, mock } from 'node:test';
 
-import { TorstApi } from '../src/api/torst';
+import { NetworkError } from '../src/api/http-client';
+import { TorstApi, TorstApiError } from '../src/api/torst';
 import { PlaybackProgress } from '../src/engine/playback-progress';
 import { InstanceManager } from '../src/instances/instance-manager';
 import { FileProgress, ProgressUpdate, TitleProgress, TorstInstance } from '../src/types/torst';
+import { createTorstTorrent } from './support/torst';
 
 const saved: FileProgress = { completion_ratio: 0.25, duration_seconds: 400, file_id: 'fil_one', position_seconds: 100, updated_at: '2026-10-25T10:00:00Z', viewed: false, viewed_at: null };
 const playlist = [{ file_index: 0, path: 'Sintel.mkv', torstFileId: 'fil_one' }];
 
 describe('server playback progress', () => {
   const originalLampa = (globalThis as any).Lampa;
+  const saveFileProgress = TorstApi.saveFileProgress.bind(TorstApi);
+  const saveTitleProgress = TorstApi.saveTitleProgress.bind(TorstApi);
   let instance: TorstInstance;
   let timelines: Map<number | string, any>;
   let listeners: Map<string, (data: any) => void>;
@@ -52,6 +56,15 @@ describe('server playback progress', () => {
     };
     mock.method(InstanceManager, 'getInstances', () => [instance]);
     mock.method(TorstApi, 'getTorrentProgress', async () => [saved]);
+    mock.method(TorstApi, 'readFileProgress', async (_instance: TorstInstance, profile: string, torrent: string, fileId: string) => {
+      try {
+        const progress = (await TorstApi.getTorrentProgress(_instance, profile, torrent)).find(file => file.file_id === fileId);
+        return { etag: progress ? '"progress-before-save"' : null, progress, torrentId: 'trr_one' };
+      } catch (error) {
+        if (error instanceof TorstApiError && error.status === 404) return undefined;
+        throw error;
+      }
+    });
     mock.method(TorstApi, 'getTitleProgress', async () => []);
     mock.method(TorstApi, 'saveTitleProgress', async (_instance: TorstInstance, _profile: string, titleKey: string, _hash: string, fileId: string, value: ProgressUpdate) => ({ ...saved, ...value, file_id: fileId, title_key: titleKey, torrent_id: 'trr_one' }));
     mock.method(TorstApi, 'saveFileProgress', async (_instance: TorstInstance, _profile: string, _hash: string, _file: string, value: ProgressUpdate) => ({ ...saved, ...value }));
@@ -88,6 +101,472 @@ describe('server playback progress', () => {
     assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
   });
 
+  it('waits for title progress to save before writing file progress', async () => {
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    let finish!: (value: TitleProgress) => void;
+    mock.method(TorstApi, 'saveTitleProgress', () => new Promise<TitleProgress>(resolve => { finish = resolve; }));
+    report({ duration: 400, time: 200 });
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    finish({ ...saved, title_key: 'tmdb-movie-123', torrent_id: 'trr_one' });
+    await PlaybackProgress.flush();
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+  });
+
+  it('keeps newer file progress after a conditional estimate conflicts', async () => {
+    const newer = { ...saved, position_seconds: 300, updated_at: '2026-10-25T20:45:00Z' };
+    mock.method(TorstApi, 'readFileProgress', async () => ({ etag: '"before"', progress: saved, torrentId: 'trr_one' }));
+    const saveFile = mock.method(TorstApi, 'saveFileProgress', async (..._args: Parameters<typeof TorstApi.saveFileProgress>) => {
+      mock.method(TorstApi, 'readFileProgress', async () => ({ etag: '"newer"', progress: newer, torrentId: 'trr_one' }));
+      throw new TorstApiError('Precondition failed', 412);
+    });
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, {});
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+    assert.equal(saveFile.mock.calls[0].arguments[5]?.etag, '"before"');
+    assert.equal(timelines.get(hash).time, 300);
+    assert.equal(saveFile.mock.callCount(), 1);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 0);
+  });
+
+  it('saves only title progress for an estimate when its torrent is available', async () => {
+    const files = mock.method(TorstApi, 'getTorrentProgress', async () => [saved]);
+    const titles = mock.method(TorstApi, 'getTitleProgress', async () => []);
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+    assert.equal(timelines.get(hash).time, 140);
+    assert.equal(files.mock.callCount(), 1);
+    assert.equal(titles.mock.callCount(), 1);
+    assert.deepEqual((TorstApi.saveTitleProgress as any).mock.calls[0].arguments[6].ifUnchanged, {
+      file_updated_at: saved.updated_at, title_updated_at: null,
+    });
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
+    assert.equal((TorstApi.readFileProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+  });
+
+  for (const matches of [true, false]) {
+    it(`checks the saved file before recovering a lost write response (matches: ${matches})`, async () => {
+      let latest = saved;
+      let etag = '"before"';
+      mock.method(TorstApi, 'readFileProgress', async () => ({ etag, progress: latest, torrentId: 'trr_one' }));
+      const fileWrites = mock.method(TorstApi, 'saveFileProgress', async () => {
+        latest = {
+          ...saved,
+          duration_seconds: 400.022,
+          position_seconds: matches ? 0 : 190,
+          updated_at: '2026-10-25T20:45:00Z',
+          viewed: matches,
+        };
+        etag = '"after"';
+        throw new NetworkError('The response was lost');
+      });
+      await PlaybackProgress.prepare(instance, 'torrent', playlist, {});
+
+      const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 365.1234, 400.0222), false);
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 365.1234, 400.0222), true);
+      assert.equal(fileWrites.mock.callCount(), 1);
+      assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 0);
+    });
+  }
+
+  for (const destination of ['file', 'title']) {
+    it(`preserves an independent exact ${destination} save matching a failed estimate`, async () => {
+      const titleKey = 'tmdb-movie-123';
+      let file = saved;
+      let title: TitleProgress | undefined;
+      mock.method(TorstApi, 'readFileProgress', async () => ({
+        etag: file === saved ? '"before"' : '"exact"', progress: file, torrentId: 'trr_one',
+      }));
+      mock.method(TorstApi, 'getTitleProgress', async () => title ? [title] : []);
+      const failBeforeSaving = async () => { throw new NetworkError('Connection failed before the write'); };
+      const fileWrites = mock.method(TorstApi, 'saveFileProgress', failBeforeSaving);
+      const titleWrites = mock.method(TorstApi, 'saveTitleProgress', async () => {
+        if (title) throw new TorstApiError('Progress changed', 409);
+        await failBeforeSaving();
+      });
+      await PlaybackProgress.prepare(instance, 'torrent', playlist, destination === 'title' ? { id: 123 } : {});
+
+      const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), false);
+      const exact = { ...saved, position_seconds: 140, updated_at: '2026-10-25T20:45:00Z' };
+      if (destination === 'title') title = { ...exact, title_key: titleKey, torrent_id: 'trr_one' };
+      else file = exact;
+
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 210, 400), true);
+      assert.equal(timelines.get(hash).time, 140);
+      assert.equal(fileWrites.mock.callCount(), destination === 'file' ? 1 : 0);
+      assert.equal(titleWrites.mock.callCount(), destination === 'title' ? 2 : 0);
+    });
+  }
+
+  for (const destination of ['file', 'title']) {
+    for (const superseded of [true, false]) {
+      it(`${superseded ? 'skips' : 'sends'} the first ${destination} estimate after acquiring authorization`, async () => {
+        instance.authType = 'bearer';
+        instance.password = 'test';
+        mock.method(TorstApi, 'saveFileProgress', saveFileProgress);
+        mock.method(TorstApi, 'saveTitleProgress', saveTitleProgress);
+        if (destination === 'title') {
+          mock.method(TorstApi, 'getTorrentProgress', async () => { throw new TorstApiError('Torrent not found', 404); });
+        }
+        await PlaybackProgress.prepare(instance, 'torrent', playlist, destination === 'title' ? { id: 123 } : {});
+        const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+
+        let startTokenRequest!: () => void;
+        let finishTokenRequest!: (response: Response) => void;
+        const tokenRequestStarted = new Promise<void>(resolve => { startTokenRequest = resolve; });
+        const tokenResponse = new Promise<Response>(resolve => { finishTokenRequest = resolve; });
+        const writes: string[] = [];
+        const originalFetch = globalThis.fetch;
+        globalThis.fetch = async (input, options) => {
+          const path = new URL(String(input)).pathname;
+          if (path === '/api/v1/access-tokens') {
+            startTokenRequest();
+            return tokenResponse;
+          }
+          if (path === '/api/v1/torrents') return Response.json({ items: [], links: {} });
+          assert.equal(options?.method, 'PUT');
+          const headers = new Headers(options.headers);
+          assert.equal(headers.get('Authorization'), 'Bearer renewed');
+          writes.push(path);
+          const value = { ...saved, position_seconds: 140 };
+          return Response.json(destination === 'title'
+            ? { ...value, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null }
+            : value);
+        };
+
+        try {
+          let isCurrent = true;
+          const estimate = PlaybackProgress.saveExternalProgress(hash, 140, 400, () => isCurrent);
+          await tokenRequestStarted;
+          isCurrent = !superseded;
+          finishTokenRequest(Response.json({ expires_at: null, secret: 'renewed' }));
+
+          assert.deepEqual(writes, []);
+          const finished = await estimate;
+          assert.deepEqual(writes, superseded ? [] : [destination === 'title'
+            ? '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123'
+            : '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one']);
+          assert.equal(finished, !superseded);
+          assert.deepEqual(notices, []);
+        } finally {
+          globalThis.fetch = originalFetch;
+        }
+      });
+    }
+  }
+
+  it('refreshes a newer exact file save when Torst rejects a title estimate', async () => {
+    const torrentHash = 'a'.repeat(40);
+    const title: TitleProgress = {
+      ...saved, position_seconds: 110, title_key: 'tmdb-movie-123',
+      torrent_id: null, updated_at: '2026-10-25T10:00:00.000000001Z',
+    };
+    let file = saved;
+    const torrent = createTorstTorrent({ files: [], hash: torrentHash, id: 'trr_one', name: 'Sintel', retention: 'persisted' });
+    mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+    mock.method(TorstApi, 'getTorrentProgress', async () => [file]);
+    mock.method(TorstApi, 'saveTitleProgress', saveTitleProgress);
+    TorstApi.resetForTesting();
+    const originalFetch = globalThis.fetch;
+    const writes: unknown[] = [];
+    globalThis.fetch = async (input, options) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/v1/torrents') return Response.json({ items: [torrent], links: {} });
+      assert.equal(path, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.equal(options?.method, 'PUT');
+      writes.push(JSON.parse(String(options.body)));
+      file = { ...saved, position_seconds: 250, updated_at: '2026-10-25T10:00:00.000000002Z' };
+      return new Response(null, { status: 409 });
+    };
+    try {
+      await PlaybackProgress.prepare(instance, torrentHash, playlist, { id: 123 });
+      const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+      assert.equal(timelines.get(hash).time, 110);
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+      assert.deepEqual(writes, [{
+        duration_seconds: 400, file_id: 'fil_one', if_unchanged: {
+          file_id: 'fil_one', file_updated_at: saved.updated_at, info_hash: torrentHash, title_updated_at: title.updated_at,
+        }, position_seconds: 140, torrent_id: 'trr_one',
+        viewed: false,
+      }]);
+      assert.equal(timelines.get(hash).time, 250);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+      assert.deepEqual(notices, []);
+    } finally {
+      globalThis.fetch = originalFetch;
+      TorstApi.resetForTesting();
+    }
+  });
+
+  it('saves title progress after the torrent disappears during playback', async () => {
+    const title: TitleProgress = { ...saved, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null, viewed: true };
+    const linked = { ...title, file_id: 'fil_one', torrent_id: 'trr_one' };
+    mock.method(TorstApi, 'getTitleProgress', async () => [linked]);
+    const write = mock.method(TorstApi, 'saveTitleProgress', async (_instance: TorstInstance, _profile: string, _key: string, _hash: string, _file: string, update: ProgressUpdate) => ({ ...title, ...update }));
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    mock.method(TorstApi, 'getTorrentProgress', async () => { throw new TorstApiError('Torrent not found', 404); });
+    mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+    PlaybackProgress.saveExternalProgress(PlaybackProgress.timelineHash(instance, 'fil_one', 42), 140, 400);
+    await PlaybackProgress.flush();
+    assert.deepEqual(write.mock.calls.map(call => call.arguments[5]), [{ duration_seconds: 400, position_seconds: 140, viewed: true }]);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal(timelines.get(PlaybackProgress.timelineHash(instance, 'fil_one', 42)).time, 140);
+    assert.deepEqual(notices, []);
+  });
+
+  it('keeps a newer unviewed file over an older viewed title when saving an estimate', async () => {
+    const title: TitleProgress = {
+      ...saved, title_key: 'tmdb-movie-123', torrent_id: 'trr_one', updated_at: '2026-10-24T10:00:00Z', viewed: true,
+    };
+    mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+    const write = mock.method(TorstApi, 'saveTitleProgress', async (
+      _instance: TorstInstance, _profile: string, _key: string, _torrent: string, _file: string, update: ProgressUpdate,
+    ) => ({ ...title, ...update, completion_ratio: update.position_seconds / update.duration_seconds }));
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    assert.equal(timelines.get(hash).percent, 25);
+
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+    assert.equal(write.mock.calls[0].arguments[5].viewed, false);
+    assert.equal(timelines.get(hash).percent, 35);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+  });
+
+  it('keeps a newer unviewed title when its older viewed file is removed', async () => {
+    const oldFile = { ...saved, viewed: true };
+    const title: TitleProgress = {
+      ...saved, title_key: 'tmdb-movie-123', torrent_id: 'trr_one', updated_at: '2026-10-25T20:45:00Z',
+    };
+    const files = mock.method(TorstApi, 'getTorrentProgress', async () => [oldFile]);
+    mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+    const write = mock.method(TorstApi, 'saveTitleProgress', async (
+      _instance: TorstInstance, _profile: string, _key: string, _torrent: string, _file: string, update: ProgressUpdate,
+    ) => ({ ...title, ...update, file_id: null, torrent_id: null }));
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+    assert.equal(timelines.get(hash).time, 140);
+    assert.equal(write.mock.calls[0].arguments[5].viewed, false);
+    assert.equal(files.mock.callCount(), 1);
+  });
+
+  it('uses title progress when the initial file lookup reports a missing torrent', async () => {
+    mock.method(TorstApi, 'getTorrentProgress', async () => { throw new TorstApiError('Torrent not found', 404); });
+    const title: TitleProgress = { ...saved, file_id: null, position_seconds: 140, title_key: 'tmdb-movie-123', torrent_id: null };
+    mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+    mock.method(TorstApi, 'saveTitleProgress', async () => title);
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    assert.equal(timelines.get(PlaybackProgress.timelineHash(instance, 'fil_one', 42)).time, 140);
+    report({ duration: 400, time: 180 });
+    await PlaybackProgress.flush();
+    assert.equal((TorstApi.saveTitleProgress as any).mock.calls[0].arguments[5].position_seconds, 180);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.deepEqual(notices, []);
+  });
+
+  it('keeps a successful title save when the torrent vanishes before the file save', async () => {
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    mock.method(TorstApi, 'saveFileProgress', async () => { throw new TorstApiError('Torrent not found', 404); });
+    report({ duration: 400, time: 200 });
+    await PlaybackProgress.flush();
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+    assert.deepEqual(notices, []);
+  });
+
+  it('shows a newer exact file position during confirmation of a lost estimate response', async () => {
+    let file = saved;
+    let title!: TitleProgress;
+    mock.method(TorstApi, 'getTorrentProgress', async () => [file]);
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const write = mock.method(TorstApi, 'saveTitleProgress', async (
+      _instance: TorstInstance, _profile: string, titleKey: string, _torrent: string, fileId: string, update: ProgressUpdate,
+    ) => {
+      if (title) throw new TorstApiError('Progress changed', 409);
+      title = { ...saved, ...update, file_id: fileId, title_key: titleKey, torrent_id: 'trr_one', updated_at: '2026-10-25T20:45:00Z' };
+      throw new NetworkError('Lost response');
+    });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), false);
+
+    let finish!: (titles: TitleProgress[]) => void;
+    let started!: () => void;
+    const titleReadStarted = new Promise<void>(resolve => { started = resolve; });
+    mock.method(TorstApi, 'getTitleProgress', () => new Promise<TitleProgress[]>(resolve => { finish = resolve; started(); }));
+    const result = PlaybackProgress.saveExternalProgress(hash, 140, 400);
+    await titleReadStarted;
+    file = { ...saved, position_seconds: 250, updated_at: '2026-10-25T20:46:00Z' };
+    finish([title]);
+    assert.equal(await result, true);
+    assert.equal(write.mock.callCount(), 2);
+    assert.equal(timelines.get(hash).time, 250);
+  });
+
+  it('does not overwrite an exact title save during replacement torrent resolution', async () => {
+    const torrentHash = 'a'.repeat(40);
+    const torrent = createTorstTorrent({ files: [], hash: torrentHash, id: 'trr_one', name: 'Sintel', retention: 'persisted' });
+    let title: TitleProgress | undefined;
+    let linkedRejected = false;
+    const conditions: unknown[] = [];
+    mock.method(TorstApi, 'getTitleProgress', async () => title ? [title] : []);
+    mock.method(TorstApi, 'saveTitleProgress', saveTitleProgress);
+    TorstApi.resetForTesting();
+    const originalFetch = globalThis.fetch;
+    const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' }, status });
+    globalThis.fetch = async (url, options) => {
+      const path = new URL(String(url)).pathname;
+      if (path === '/api/v1/torrents') {
+        if (linkedRejected) {
+          title = { ...saved, file_id: null, position_seconds: 250, title_key: 'tmdb-movie-123', torrent_id: null, updated_at: '2026-10-25T20:45:00Z' };
+          return json({ items: [], links: {} });
+        }
+        return json({ items: [torrent], links: {} });
+      }
+      assert.equal(path, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.equal(options?.method, 'PUT');
+      const body = JSON.parse(String(options?.body));
+      conditions.push(body.if_unchanged);
+      if (body.torrent_id) {
+        linkedRejected = true;
+        return json({ errors: [{ pointer: '/file_id' }], type: 'tag:skunkie.github.io,2026:torrplay/problems/validation-failed' }, 422);
+      }
+      return json({ detail: 'Progress changed' }, 409);
+    };
+    try {
+      await PlaybackProgress.prepare(instance, torrentHash, playlist, { id: 123 });
+      const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+      assert.equal(title?.position_seconds, 250);
+      assert.equal(timelines.get(hash).time, 250);
+      assert.deepEqual(conditions, Array(2).fill({
+        file_id: 'fil_one', file_updated_at: saved.updated_at, info_hash: torrentHash, title_updated_at: null,
+      }));
+    } finally {
+      globalThis.fetch = originalFetch;
+      TorstApi.resetForTesting();
+    }
+  });
+
+  for (const source of ['title', 'file']) {
+    it(`keeps ${source} progress updated during external playback`, async () => {
+      const save = TorstApi.saveTitleProgress;
+      await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+      const newer = { ...saved, completion_ratio: 0.75, position_seconds: 300, updated_at: '2026-10-25T20:45:00Z' };
+      if (source === 'title') {
+        mock.method(TorstApi, 'getTitleProgress', async () => [{
+          ...newer, file_id: 'fil_other', title_key: 'tmdb-movie-123', torrent_id: 'trr_other',
+        }]);
+      } else {
+        mock.method(TorstApi, 'getTorrentProgress', async () => [newer]);
+      }
+      const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+      const estimate = mock.method(TorstApi, 'saveTitleProgress', async () => { throw new TorstApiError('Progress changed', 409); });
+      assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+      await PlaybackProgress.flush();
+      assert.equal(timelines.get(hash).time, 300);
+      assert.equal(estimate.mock.callCount(), 1);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+      mock.method(TorstApi, 'saveTitleProgress', save);
+      report({ duration: 400, time: 180 });
+      await PlaybackProgress.flush();
+      assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+    });
+  }
+
+  for (const source of ['title', 'file']) {
+    it(`does not recreate ${source} progress cleared during external playback`, async () => {
+      const title: TitleProgress = { ...saved, title_key: 'tmdb-movie-123', torrent_id: 'trr_one' };
+      mock.method(TorstApi, 'getTitleProgress', async () => [title]);
+      await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+      if (source === 'title') {
+        mock.method(TorstApi, 'getTitleProgress', async () => []);
+      } else {
+        mock.method(TorstApi, 'getTorrentProgress', async () => []);
+      }
+
+      const estimate = mock.method(TorstApi, 'saveTitleProgress', async () => { throw new TorstApiError('Progress changed', 409); });
+      assert.equal(await PlaybackProgress.saveExternalProgress(PlaybackProgress.timelineHash(instance, 'fil_one', 42), 140, 400), true);
+      await PlaybackProgress.flush();
+      assert.equal(estimate.mock.callCount(), 1);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    });
+  }
+
+  it('discards the completion mark from an estimate after a failed title write', async () => {
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const write = TorstApi.saveTitleProgress;
+    mock.method(TorstApi, 'saveTitleProgress', async () => { throw new TorstApiError('Unavailable', 503); });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    PlaybackProgress.saveExternalProgress(hash, 390, 400);
+    await PlaybackProgress.flush();
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+
+    mock.method(TorstApi, 'saveTitleProgress', write);
+    PlaybackProgress.saveExternalProgress(hash, 140, 400);
+    await PlaybackProgress.flush();
+    const expected = { duration_seconds: 400, position_seconds: 140, viewed: false };
+    assert.deepEqual((TorstApi.saveTitleProgress as any).mock.calls[0].arguments[5], expected);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+  });
+
+  it('skips a title estimate when the playback-start title read failed', async () => {
+    const titles = mock.method(TorstApi, 'getTitleProgress', async () => { throw new TorstApiError('Unavailable', 503); });
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    assert.equal(await PlaybackProgress.saveExternalProgress(hash, 140, 400), true);
+    assert.equal(titles.mock.callCount(), 1);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal(timelines.get(hash).time, saved.position_seconds);
+  });
+
+  it('keeps an unseen resume point after an estimate fails the freshness check', async () => {
+    mock.method(TorstApi, 'getTorrentProgress', async () => { throw new TorstApiError('Unavailable', 503); });
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });
+    mock.method(TorstApi, 'getTorrentProgress', async () => [saved]);
+    mock.method(TorstApi, 'readFileProgress', async (_instance: TorstInstance, profile: string, torrent: string, fileId: string) => {
+      try {
+        const progress = (await TorstApi.getTorrentProgress(_instance, profile, torrent)).find(file => file.file_id === fileId);
+        return { etag: progress ? '"progress-before-save"' : null, progress, torrentId: 'trr_one' };
+      } catch (error) {
+        if (error instanceof TorstApiError && error.status === 404) return undefined;
+        throw error;
+      }
+    });
+    mock.method(TorstApi, 'getTitleProgress', async () => { throw new TorstApiError('Unavailable', 503); });
+
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    PlaybackProgress.saveExternalProgress(hash, 140, 400);
+    await PlaybackProgress.flush();
+    report({ duration: 400, time: 60 });
+    await PlaybackProgress.flush();
+
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+  });
+
+  it('accepts a later external estimate after its own earlier progress save', async () => {
+    let latest = saved;
+    mock.method(TorstApi, 'getTorrentProgress', async () => [latest]);
+    const writes = mock.method(TorstApi, 'saveFileProgress', async (_instance: TorstInstance, _profile: string, _hash: string, _file: string, update: ProgressUpdate) => {
+      latest = { ...latest, ...update, updated_at: '2026-10-25T20:45:00Z' };
+      return latest;
+    });
+    await PlaybackProgress.prepare(instance, 'torrent', playlist, {});
+    const hash = PlaybackProgress.timelineHash(instance, 'fil_one', 42);
+    PlaybackProgress.saveExternalProgress(hash, 140, 400);
+    await PlaybackProgress.flush();
+    PlaybackProgress.saveExternalProgress(hash, 200, 400);
+    await PlaybackProgress.flush();
+    assert.deepEqual(writes.mock.calls.map(call => call.arguments[4].position_seconds), [140, 200]);
+  });
+
   it('chooses the newest exact title or file record without matching a neighboring title', async () => {
     mock.method(TorstApi, 'getTitleProgress', async () => [
       { ...saved, completion_ratio: 0.5, position_seconds: 200, title_key: 'tmdb-movie-123', torrent_id: null, updated_at: '2026-10-24T10:00:00Z' },
@@ -100,7 +579,7 @@ describe('server playback progress', () => {
     assert.equal(timelines.get(PlaybackProgress.timelineHash(instance, 'fil_one', 42)).time, 200);
   });
 
-  it('keeps file progress working when title progress reads or writes fail', async () => {
+  it('saves player-reported file progress when title progress reads or writes fail', async () => {
     mock.method(TorstApi, 'getTitleProgress', async () => { throw new Error('offline'); });
     mock.method(TorstApi, 'saveTitleProgress', async () => { throw new Error('offline'); });
     await PlaybackProgress.prepare(instance, 'torrent', playlist, { id: 123 });

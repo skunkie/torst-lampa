@@ -303,17 +303,25 @@ export class ExternalProgress {
     const duration = observed.duration_seconds;
     if (!session.reportedPositions.has(item) && timeline && position !== null && duration !== null
       && Number.isFinite(position) && Number.isFinite(duration) && position > 10 && duration > 0 && duration <= 1000000 && position <= duration) {
-      const resumeSeconds = position / duration >= 0.9 ? 0 : position;
-      const percent = position / duration >= 0.9 ? 100 : resumeSeconds / duration * 100;
-      this.isUpdatingTimeline = true;
-      try {
-        Lampa.Timeline?.update({ ...timeline, duration, percent, time: resumeSeconds });
-      } finally {
-        this.isUpdatingTimeline = false;
-      }
       if (session.instance.profileId) {
-        PlaybackProgress.saveExternalProgress(timeline.hash, position / duration >= 0.9 ? position : resumeSeconds, duration);
-        await PlaybackProgress.flush();
+        const stillApplies = () => this.isCurrent(session) && session.item === item
+          && session.launchRevision === launchRevision && !session.reportedPositions.has(item)
+          && (typeof document === 'undefined' || document.visibilityState !== 'hidden');
+        const finished = await PlaybackProgress.saveExternalProgress(timeline.hash, position, duration, stillApplies);
+        if (!finished && !session.reportedPositions.has(item)) {
+          session.hasLeftPage = true;
+          return;
+        }
+      } else {
+        const viewed = position / duration >= 0.9;
+        const resumeSeconds = viewed ? 0 : position;
+        const percent = viewed ? 100 : position / duration * 100;
+        this.isUpdatingTimeline = true;
+        try {
+          Lampa.Timeline?.update({ ...timeline, duration, percent, time: resumeSeconds });
+        } finally {
+          this.isUpdatingTimeline = false;
+        }
       }
     }
     if (this.isCurrent(session) && session.item === item && session.launchRevision === launchRevision && !observed.streaming) {

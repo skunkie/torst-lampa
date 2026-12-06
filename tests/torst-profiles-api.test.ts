@@ -60,6 +60,49 @@ describe('Torst profiles and progress API', () => {
     assert.deepEqual(methods, ['GET', 'PATCH']);
   });
 
+  for (const destination of ['file', 'title']) {
+    it(`returns a rejected ${destination} estimate without replaying it with a refreshed token`, async () => {
+      const bearer: TorstInstance = {
+        accessToken: 'previous', accessTokenExpiresAtMs: Date.now() + 60000, authType: 'bearer',
+        id: 'bearer', name: 'Bearer', password: 'test', profileId: 'prf_one', url: instance.url,
+      };
+      const update = { duration_seconds: 400, position_seconds: 140, viewed: false };
+      const titleKey = 'tmdb-movie-123';
+      const writes: Array<string | null> = [];
+      let refreshes = 0;
+      globalThis.fetch = async (input, options) => {
+        const path = new URL(String(input)).pathname;
+        if (path === '/api/v1/access-tokens') {
+          refreshes++;
+          return json({ expires_at: null, secret: 'renewed' });
+        }
+        if (path === '/api/v1/profiles' || path === '/api/v1/torrents') return json({ items: [], links: {} });
+        assert.equal(options?.method, 'PUT');
+        assert.equal(path, destination === 'title'
+          ? `/api/v1/profiles/prf_one/title-progress/${titleKey}`
+          : '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one');
+        const authorization = new Headers(options.headers).get('Authorization');
+        writes.push(authorization);
+        return authorization === 'Bearer previous' ? new Response(null, { status: 401 }) : json(progress);
+      };
+
+      const write = destination === 'title'
+        ? TorstApi.saveTitleProgress(bearer, 'prf_one', titleKey, hash, 'fil_one', update, {
+          canWrite: () => true,
+          ifUnchanged: { file_updated_at: null, title_updated_at: null },
+        })
+        : TorstApi.saveFileProgress(bearer, 'prf_one', hash, 'fil_one', update, { etag: '"before"', torrentId: 'trr_one' });
+      await assert.rejects(write, (error: unknown) => error instanceof TorstApiError && error.status === 401);
+      assert.deepEqual(writes, ['Bearer previous']);
+      assert.equal(refreshes, 0);
+
+      // An ordinary read can acquire a fresh token without replaying the estimate.
+      assert.deepEqual(await TorstApi.getProfiles(bearer), []);
+      assert.equal(refreshes, 1);
+      assert.deepEqual(writes, ['Bearer previous']);
+    });
+  }
+
   it('preserves a device-profile deletion rejection', async () => {
     globalThis.fetch = async (_input, options) => {
       assert.equal(options?.method, 'DELETE');
@@ -88,6 +131,72 @@ describe('Torst profiles and progress API', () => {
     assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 100, viewed: false }), progress);
   });
 
+  for (const hasProgress of [true, false]) {
+    it(`writes file progress conditionally when progress is ${hasProgress ? 'present' : 'absent'}`, async () => {
+      let writes = 0;
+      globalThis.fetch = async (input, options) => {
+        const url = new URL(String(input));
+        if (url.pathname === '/api/v1/torrents') return json({ items: [torrent], links: {} });
+        if (url.pathname.endsWith('/progress')) return json({ items: [], links: {} });
+        assert.equal(url.pathname, '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one');
+        if (options?.method !== 'PUT') return hasProgress
+          ? json(progress, 200, { ETag: '"progress-v1"' })
+          : json({ detail: 'No progress' }, 404);
+        writes++;
+        const headers = new Headers(options.headers);
+        assert.equal(headers.get('If-Match'), hasProgress ? '"progress-v1"' : null);
+        assert.equal(headers.get('If-None-Match'), hasProgress ? null : '*');
+        return json({ detail: 'Progress changed' }, 412);
+      };
+      const snapshot = await TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one');
+      assert.equal(snapshot?.progress?.position_seconds, hasProgress ? 100 : undefined);
+      assert.ok(snapshot);
+      await assert.rejects(
+        TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }, snapshot),
+        (error: unknown) => error instanceof TorstApiError && error.status === 412
+      );
+      assert.equal(writes, 1);
+    });
+  }
+
+  it('saves a title without a cached torrent ID after a conditional file write returns 404', async () => {
+    const update = { duration_seconds: 400, position_seconds: 140, viewed: false };
+    const title = { ...progress, ...update, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null };
+    let lookups = 0;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') {
+        lookups++;
+        return json({ items: [torrent], links: {} });
+      }
+      if (url.pathname.endsWith('/fil_one')) {
+        if (options?.method !== 'PUT') return json(progress, 200, { ETag: '"progress-v1"' });
+        return new Response(null, { status: 404 });
+      }
+      assert.equal(url.pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.deepEqual(JSON.parse(String(options?.body)), update);
+      return json(title);
+    };
+    const snapshot = await TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one');
+    assert.ok(snapshot);
+    await assert.rejects(
+      TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update, snapshot),
+      (error: unknown) => error instanceof TorstApiError && error.status === 404
+    );
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update, { titleOnly: true }), title);
+    assert.equal(lookups, 1);
+  });
+
+  it('does not treat progress on a removed torrent as safe to create', async () => {
+    let lookups = 0;
+    globalThis.fetch = async input => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') return json({ items: ++lookups === 1 ? [torrent] : [], links: {} });
+      return json({ detail: 'Torrent not found' }, 404);
+    };
+    assert.equal(await TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one'), undefined);
+  });
+
   it('follows title progress cursors and saves the associated opaque file and torrent IDs', async () => {
     const title = { ...progress, title_key: 'tmdb-tv-123-s1e1', torrent_id: 'trr_one' };
     globalThis.fetch = async (input, options) => {
@@ -106,6 +215,134 @@ describe('Torst profiles and progress API', () => {
     };
     assert.deepEqual(await TorstApi.getTitleProgress(instance, 'prf_one', 'tmdb-tv-123-'), [title]);
     assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', 'tmdb-tv-123-s1e1', hash, 'fil_one', { duration_seconds: 400, position_seconds: 100, viewed: false }), title);
+  });
+
+  it('saves title progress without a link when torrent lookup finds nothing', async () => {
+    const update = { duration_seconds: 400, position_seconds: 100, viewed: false };
+    const title = { ...progress, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null };
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') return json({ items: [], links: {} });
+      assert.equal(url.pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.equal(options?.method, 'PUT');
+      assert.deepEqual(JSON.parse(String(options.body)), update);
+      return json(title, 201);
+    };
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
+  });
+
+  it('retries an invalid file link as a title-only save, preserving unrelated validation errors', async () => {
+    const update = { duration_seconds: 400, position_seconds: 100, viewed: false };
+    const title = { ...progress, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null };
+    const bodies: unknown[] = [];
+    let rejectedPointer = '/file_id';
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') return json({ items: [torrent], links: {} });
+      assert.equal(url.pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.equal(options?.method, 'PUT');
+      const body = JSON.parse(String(options.body));
+      bodies.push(body);
+      if (body.file_id) return json({
+        errors: [{ pointer: rejectedPointer }],
+        type: 'tag:skunkie.github.io,2026:torrplay/problems/validation-failed',
+      }, 422);
+      return json(title, 201);
+    };
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
+    assert.deepEqual(bodies, [{ ...update, file_id: 'fil_one', torrent_id: 'trr_one' }, update]);
+    rejectedPointer = '/position_seconds';
+    await assert.rejects(TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), (error: unknown) => error instanceof TorstApiError && error.status === 422);
+    assert.equal(bodies.length, 3);
+  });
+
+  it('checks whether the file disappeared before retrying a status-only title error', async () => {
+    const update = { duration_seconds: 400, position_seconds: 140, viewed: false };
+    const title = { ...progress, ...update, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null };
+    let hasTorrent = true;
+    let unlinkedWrites = 0;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') return json({ items: hasTorrent ? [torrent] : [], links: {} });
+      if (url.pathname === '/api/v1/torrents/trr_one/files/fil_one') {
+        return new Response(null, { status: hasTorrent ? 200 : 404 });
+      }
+      assert.equal(url.pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      const body = JSON.parse(String(options?.body));
+      if (body.file_id) return new Response(null, { status: 422 });
+      unlinkedWrites++;
+      assert.deepEqual(body, update);
+      return json(title);
+    };
+
+    await assert.rejects(
+      TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update),
+      (error: unknown) => error instanceof TorstApiError && error.status === 422
+    );
+    assert.equal(unlinkedWrites, 0);
+    hasTorrent = false;
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
+    assert.equal(unlinkedWrites, 1);
+  });
+
+  it('can save title-only progress if a stale link cannot be refreshed', async () => {
+    const update = { duration_seconds: 400, position_seconds: 100, viewed: false };
+    const title = { ...progress, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null };
+    let lookups = 0;
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') {
+        return ++lookups === 1 ? json({ items: [torrent], links: {} }) : json({ detail: 'Unavailable' }, 503);
+      }
+      assert.equal(url.pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      const body = JSON.parse(String(options?.body));
+      if (body.file_id) return json({
+        errors: [{ pointer: '/file_id' }],
+        type: 'tag:skunkie.github.io,2026:torrplay/problems/validation-failed',
+      }, 422);
+      assert.deepEqual(body, update);
+      return json(title);
+    };
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
+    assert.equal(lookups, 2);
+  });
+
+  it('refreshes the torrent ID for title saves and file reads and writes after the same info hash is re-added', async () => {
+    const update = { duration_seconds: 400, position_seconds: 100, viewed: false };
+    const title = { ...progress, title_key: 'tmdb-movie-123', torrent_id: 'trr_three' };
+    const requests: string[] = [];
+    let liveId = 'trr_one';
+    globalThis.fetch = async (input, options) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/api/v1/torrents') {
+        assert.equal(url.searchParams.get('info_hash'), hash);
+        return json({ items: [{ ...torrent, id: liveId }], links: {} });
+      }
+      if (options?.method !== 'PUT') {
+        const id = url.pathname.split('/')[6];
+        requests.push(`read:${id}`);
+        return id === liveId ? json({ items: [progress], links: {} }) : json({ detail: 'Torrent not found' }, 404);
+      }
+      if (url.pathname.endsWith('/title-progress/tmdb-movie-123')) {
+        const { torrent_id: id } = JSON.parse(String(options.body));
+        requests.push(`title:${id}`);
+        return id === liveId ? json({ ...title, torrent_id: id }) : json({
+          errors: [{ pointer: '/file_id' }],
+          type: 'tag:skunkie.github.io,2026:torrplay/problems/validation-failed',
+        }, 422);
+      }
+      const id = url.pathname.split('/')[6];
+      requests.push(`file:${id}`);
+      return id === liveId ? json(progress) : json({ detail: 'Torrent not found' }, 404);
+    };
+    await TorstApi.getTorrentProgress(instance, 'prf_one', hash);
+    liveId = 'trr_two';
+    assert.deepEqual(await TorstApi.getTorrentProgress(instance, 'prf_one', hash), [progress]);
+    liveId = 'trr_three';
+    assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
+    liveId = 'trr_four';
+    assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update), progress);
+    assert.deepEqual(requests, ['read:trr_one', 'read:trr_one', 'read:trr_two', 'title:trr_two', 'title:trr_three', 'file:trr_three', 'file:trr_four']);
   });
 
   it('reads one movie title directly without collecting neighboring title keys', async () => {

@@ -13,7 +13,7 @@ import { PlaybackRecovery } from '../src/engine/playback-recovery';
 import { playTorrentFile } from '../src/engine/playback-session';
 import { resetPlayerPlaylistForTesting } from '../src/engine/player-playlist';
 import { InstanceManager } from '../src/instances/instance-manager';
-import { FileProgress, FileViewing, ProgressUpdate, TorstInstance } from '../src/types/torst';
+import { FileProgress, FileViewing, ProgressUpdate, TitleProgress, TorstInstance } from '../src/types/torst';
 import { PreloadModal } from '../src/ui/preload-modal';
 
 const viewing: FileViewing = { duration_seconds: 400, id: 'vwg_one', links: { self: '/api/v1/torrents/trr_one/files/fil_one/viewings/vwg_one' }, position_seconds: 140, streaming: false };
@@ -79,6 +79,15 @@ describe('external player progress', () => {
     mock.method(TorstApi, 'getFileViewing', async () => viewing);
     mock.method(TorstApi, 'deleteFileViewing', async () => {});
     mock.method(TorstApi, 'getTorrentProgress', async () => [saved]);
+    mock.method(TorstApi, 'readFileProgress', async (_instance: TorstInstance, profile: string, torrent: string, fileId: string) => {
+      try {
+        const progress = (await TorstApi.getTorrentProgress(_instance, profile, torrent)).find(file => file.file_id === fileId);
+        return { etag: progress ? '"progress-before-save"' : null, progress, torrentId: 'trr_one' };
+      } catch (error) {
+        if (error instanceof TorstApiError && error.status === 404) return undefined;
+        throw error;
+      }
+    });
     mock.method(TorstApi, 'getTitleProgress', async () => []);
     mock.method(TorstApi, 'saveFileProgress', async (_instance: TorstInstance, _profile: string, _hash: string, _file: string, progress: ProgressUpdate) => ({ ...saved, ...progress }));
     mock.method(TorstApi, 'saveTitleProgress', async (_instance: TorstInstance, _profile: string, titleKey: string, _hash: string, fileId: string, progress: ProgressUpdate) => ({ ...saved, ...progress, file_id: fileId, title_key: titleKey, torrent_id: 'trr_one' }));
@@ -160,15 +169,58 @@ describe('external player progress', () => {
     assert.equal((TorstApi.getFileViewing as any).mock.callCount(), 1);
   });
 
-  it('saves file and title progress in profile mode while preserving native local records', async () => {
+  it('saves only title progress for a catalog estimate in profile mode while preserving native local records', async () => {
     timelines.set('local', { time: 50 });
     const hash = await useProfile();
     arm();
     await returnToLampa();
     assert.equal(timelines.get(hash).time, 140);
     assert.equal(timelines.get('local').time, 50);
-    assert.deepEqual((TorstApi.saveFileProgress as any).mock.calls[0].arguments.slice(1), ['prf_one', 'torrent', 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }]);
-    assert.deepEqual((TorstApi.saveTitleProgress as any).mock.calls[0].arguments.slice(1), ['prf_one', 'tmdb-movie-123', 'torrent', 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }]);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.deepEqual((TorstApi.saveTitleProgress as any).mock.calls[0].arguments.slice(1, 6), ['prf_one', 'tmdb-movie-123', 'torrent', 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }]);
+  });
+
+  it('keeps an ended viewing for retry when the title estimate write fails', async () => {
+    const hash = await useProfile();
+    const write = TorstApi.saveTitleProgress;
+    const failedWrite = mock.method(TorstApi, 'saveTitleProgress', async () => { throw new TorstApiError('Unavailable', 503); });
+    arm();
+    await returnToLampa();
+    assert.equal(failedWrite.mock.callCount(), 1);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal(timelines.get(hash).time, saved.position_seconds);
+    assert.equal((TorstApi.deleteFileViewing as any).mock.callCount(), 0);
+    mock.method(TorstApi, 'saveTitleProgress', write);
+    browser.dispatchEvent(new Event('focus'));
+    mock.timers.tick(2000);
+    await settle();
+    assert.equal(timelines.get(hash).time, 140);
+    assert.equal((TorstApi.deleteFileViewing as any).mock.callCount(), 1);
+  });
+
+  it('retries the final estimate when Lampa was hidden during conflict refresh', async () => {
+    const hash = await useProfile();
+    const write = mock.method(TorstApi, 'saveTitleProgress', async () => { throw new TorstApiError('Progress changed', 409); });
+    let finish!: (records: Awaited<ReturnType<typeof TorstApi.getTitleProgress>>) => void;
+    mock.method(TorstApi, 'getTitleProgress', () => new Promise(resolve => { finish = resolve; }));
+    arm();
+    await returnToLampa();
+    page.visibilityState = 'hidden';
+    page.dispatchEvent(new Event('visibilitychange'));
+    finish([]);
+    await settle();
+    assert.equal(write.mock.callCount(), 1);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.deleteFileViewing as any).mock.callCount(), 0);
+
+    mock.method(TorstApi, 'getTitleProgress', async () => []);
+    page.visibilityState = 'visible';
+    page.dispatchEvent(new Event('visibilitychange'));
+    mock.timers.tick(2000);
+    await settle();
+    assert.equal(write.mock.callCount(), 2);
+    assert.equal(timelines.get(hash).time, saved.position_seconds);
+    assert.equal((TorstApi.deleteFileViewing as any).mock.callCount(), 1);
   });
 
   it('saves direct Android timeline reports to the profile and preserves them over viewing estimates', async () => {
@@ -191,8 +243,8 @@ describe('external player progress', () => {
     (globalThis as any).Lampa.Timeline.update({ duration: 400, hash: timelineHash, percent: 50, time: 200 });
     await PlaybackProgress.flush();
     const calls = (TorstApi.saveFileProgress as any).mock.calls;
-    assert.equal(calls.length, 2);
-    assert.equal(calls[1].arguments[4].position_seconds, 200);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].arguments[4].position_seconds, 200);
   });
 
   for (const viewingState of ['missing', 'expired']) {
@@ -221,7 +273,8 @@ describe('external player progress', () => {
       if (change === 'removed') mock.method(InstanceManager, 'getInstances', () => []);
       (globalThis as any).Lampa.Timeline.update({ duration: 400, hash: timelineHash, percent: 50, time: 200 });
       await PlaybackProgress.flush();
-      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+      assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
     });
   }
 
@@ -260,7 +313,8 @@ describe('external player progress', () => {
     ExternalProgress.cancel();
     (globalThis as any).Lampa.Timeline.update({ duration: 400, hash: timelineHash, percent: 50, time: 200 });
     await PlaybackProgress.flush();
-    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
   });
 
   it('does not treat server timeline hydration as an Android position report', async () => {
@@ -270,7 +324,8 @@ describe('external player progress', () => {
     assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
     await returnToLampa();
     assert.equal(timelines.get(timelineHash).time, 140);
-    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
   });
 
   it('preserves completed Android reports whose resume time was reset to zero', async () => {
@@ -452,7 +507,7 @@ describe('external player progress', () => {
     await useProfile();
     arm();
     await returnToLampa();
-    assert.equal((TorstApi.saveFileProgress as any).mock.calls[0].arguments[4].viewed, true);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.calls[0].arguments[5].viewed, true);
   });
 
   it('lets a late exact report correct an estimated completion mark', async () => {
@@ -460,15 +515,21 @@ describe('external player progress', () => {
     mock.method(TorstApi, 'getFileViewing', async () => ({ ...viewing, position_seconds: 360 }));
     arm();
     await returnToLampa();
-    assert.equal((TorstApi.saveFileProgress as any).mock.calls[0].arguments[4].viewed, true);
+    assert.equal((TorstApi.saveTitleProgress as any).mock.calls[0].arguments[5].viewed, true);
     (item.timeline as any).handler(50, 200, 400);
     await PlaybackProgress.flush();
-    const corrected = (TorstApi.saveFileProgress as any).mock.calls[1].arguments[4];
+    const corrected = (TorstApi.saveFileProgress as any).mock.calls[0].arguments[4];
     assert.equal(corrected.position_seconds, 200);
     assert.equal(corrected.viewed, false);
   });
 
   it('preserves an estimated completion mark across later fallback saves', async () => {
+    let savedTitle: TitleProgress | undefined;
+    mock.method(TorstApi, 'getTitleProgress', async () => savedTitle ? [savedTitle] : []);
+    mock.method(TorstApi, 'saveTitleProgress', async (_instance: TorstInstance, _profile: string, titleKey: string, _hash: string, fileId: string, progress: ProgressUpdate) => {
+      savedTitle = { ...saved, ...progress, file_id: fileId, title_key: titleKey, torrent_id: 'trr_one' };
+      return savedTitle;
+    });
     await useProfile();
     let position = 360;
     mock.method(TorstApi, 'getFileViewing', async () => ({ ...viewing, position_seconds: position, streaming: true }));
@@ -476,16 +537,15 @@ describe('external player progress', () => {
     await returnToLampa();
     position = 200;
     await returnToLampa();
-    for (const method of [TorstApi.saveFileProgress, TorstApi.saveTitleProgress]) {
-      const calls = (method as any).mock.calls;
-      assert.equal(calls.length, 2);
-      assert.equal(calls[0].arguments[calls[0].arguments.length - 1].viewed, true);
-      assert.equal(calls[1].arguments[calls[1].arguments.length - 1].viewed, true);
-      assert.equal(calls[1].arguments[calls[1].arguments.length - 1].position_seconds, 200);
-    }
+    assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+    const calls = (TorstApi.saveTitleProgress as any).mock.calls;
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].arguments[5].viewed, true);
+    assert.equal(calls[1].arguments[5].viewed, true);
+    assert.equal(calls[1].arguments[5].position_seconds, 200);
     (item.timeline as any).handler(50, 200, 400);
     await PlaybackProgress.flush();
-    assert.equal((TorstApi.saveFileProgress as any).mock.calls[2].arguments[4].viewed, false);
+    assert.equal((TorstApi.saveFileProgress as any).mock.calls[0].arguments[4].viewed, false);
     assert.equal((TorstApi.saveTitleProgress as any).mock.calls[2].arguments[5].viewed, false);
   });
 
@@ -496,7 +556,7 @@ describe('external player progress', () => {
     await returnToLampa();
     (item.timeline as any).handler(50, 200, 400);
     await PlaybackProgress.flush();
-    assert.equal((TorstApi.saveFileProgress as any).mock.calls[1].arguments[4].viewed, true);
+    assert.equal((TorstApi.saveFileProgress as any).mock.calls[0].arguments[4].viewed, true);
   });
 
   it('measures later returns while the same external stream is still open', async () => {
@@ -592,7 +652,8 @@ describe('external player progress', () => {
       await returnToLampa();
       assert.equal(restored, 1);
       assert.equal(timelines.get((played.timeline as any).hash).time, 140);
-      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), hasProfile ? 1 : 0);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
+      assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), hasProfile ? 1 : 0);
     });
   }
 
@@ -627,7 +688,8 @@ describe('external player progress', () => {
       mock.timers.tick(2000);
       await settle();
       assert.equal(focusedController, 'modal');
-      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 1);
+      assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), returnSignal === 'suspension' ? 0 : 1);
+      assert.equal((TorstApi.saveTitleProgress as any).mock.callCount(), 1);
       assert.equal(await startPlayback(), true);
       assert.equal(launchCount, 2);
     });
@@ -763,11 +825,11 @@ describe('external player progress', () => {
   it('keeps a relaunched viewing while an earlier progress save finishes', async () => {
     await useProfile();
     arm();
-    let finish!: (value: FileProgress) => void;
-    mock.method(TorstApi, 'saveFileProgress', () => new Promise<FileProgress>(resolve => { finish = resolve; }));
+    let finish!: (value: TitleProgress) => void;
+    mock.method(TorstApi, 'saveTitleProgress', () => new Promise<TitleProgress>(resolve => { finish = resolve; }));
     await returnToLampa();
     listeners.get('external')!(item);
-    finish(saved);
+    finish({ ...saved, title_key: 'tmdb-movie-123', torrent_id: 'trr_one' });
     await settle();
     assert.equal((TorstApi.deleteFileViewing as any).mock.callCount(), 0);
     assert.equal(ExternalProgress.isTracked(item), true);
