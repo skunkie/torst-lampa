@@ -65,11 +65,6 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
       grid-template-columns: 2.25em minmax(0, 1fr);
       column-gap: 0.4em;
     }
-    .torst-preload-stats__buffer-sizes:not([hidden]) {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) 0.55em minmax(0, 1fr);
-      column-gap: 0.25em;
-    }
     @media (max-width: 767px) {
       .torst-preload-stats {
         grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
@@ -78,6 +73,10 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
       .torst-preload-stats__item {
         margin-right: 0.4em;
         margin-left: 0.4em;
+      }
+      .torst-preload-stats--populated dt {
+        min-height: 2em;
+        line-height: 1;
       }
       .torst-preload-stats__buffer {
         grid-template-columns: minmax(0, 1fr);
@@ -114,27 +113,22 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
   const sizes = document.createElement('span');
   sizes.className = 'torst-preload-stats__buffer-sizes';
   sizes.hidden = true;
-  const downloadedSize = document.createElement('span');
-  const targetSize = document.createElement('span');
-  const separator = document.createElement('span');
-  separator.textContent = ' / ';
-  sizes.appendChild(downloadedSize);
-  sizes.appendChild(separator);
-  sizes.appendChild(targetSize);
   buffer.appendChild(percentage);
   buffer.appendChild(sizes);
   addStat(translate('title_buffer', 'Buffer'), buffer);
   const showSpeed = addStat(translate('playback_info_speed', 'Download speed'));
-  const showPeers = addStat(translate('torst_preload_connected_peers', 'Connected peers'));
-  const showEta = addStat(translate('torst_preload_estimated_wait', 'Estimated wait'));
+  const showPeers = addStat(translate('torst_preload_connected_peers', 'Peers'));
+  const showEta = addStat(translate('torst_preload_estimated_wait', 'Wait'));
   nativeStats.replaceWith(style, panel);
 
   return ({ completedBytes, downloadRateBytesPerSecond, etaSeconds, peerCount, progressPercent, targetBytes }) => {
     const { bytesToSize } = Lampa.Utils;
     percentage.textContent = Math.round(progressPercent) + '% ';
-    downloadedSize.textContent = bytesToSize(completedBytes);
-    targetSize.textContent = bytesToSize(targetBytes);
-    sizes.hidden = false;
+    sizes.textContent = bytesToSize(completedBytes) + ' / ' + bytesToSize(targetBytes);
+    if (sizes.hidden) {
+      sizes.hidden = false;
+      panel.className += ' torst-preload-stats--populated';
+    }
     showSpeed(downloadRateBytesPerSecond ? bytesToSize(downloadRateBytesPerSecond * 8, true) : `0 ${translate('speed_bit', 'bps')}`);
     showPeers(String(peerCount));
     showEta(etaSeconds === null ? undefined : formatEta(etaSeconds));

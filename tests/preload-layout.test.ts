@@ -14,7 +14,8 @@ import { build } from 'esbuild';
 
 interface LabelPosition {
   left: number,
-  top: number
+  top: number,
+  valueTop: number
 }
 
 interface BufferSlot {
@@ -24,9 +25,9 @@ interface BufferSlot {
 
 interface StatsSnapshot {
   bufferSlots: BufferSlot[],
-  downloaded: string,
   hasOverflow: boolean,
   height: number,
+  size: string,
   sizeLines: number,
   speed: string,
   speedLines: number,
@@ -88,9 +89,8 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
         const panel = document.querySelector('.torst-preload-stats');
         function measure() {
           const [percentage, sizes] = panel.querySelector('.torst-preload-stats__buffer').children;
-          const [downloaded, , target] = sizes.children;
           const [, speed] = panel.querySelectorAll('dd');
-          const bufferSlots = [percentage, downloaded, target].map(element => {
+          const bufferSlots = [percentage, sizes].map(element => {
             const { left, width } = element.getBoundingClientRect();
             return { left, width };
           });
@@ -101,13 +101,13 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
             return range.getClientRects().length;
           };
           const hasOverflow = left < 0 || right > innerWidth || panel.scrollWidth > panel.clientWidth
-            || [downloaded, target, speed].some(element => element.scrollWidth > element.clientWidth);
+            || [sizes, speed].some(element => element.scrollWidth > element.clientWidth);
           return {
             bufferSlots,
-            downloaded: downloaded.textContent,
             hasOverflow,
             height,
-            sizeLines: Math.max(countLines(downloaded), countLines(target)),
+            size: sizes.textContent,
+            sizeLines: countLines(sizes),
             speed: speed.textContent,
             speedLines: countLines(speed),
             top,
@@ -155,7 +155,8 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
         const panel = page.document.querySelector('.torst-preload-stats');
         const labels = Array.from(panel.querySelectorAll('div:not([hidden]) dt'), label => {
           const { left, top } = label.getBoundingClientRect();
-          return { left, top };
+          const valueTop = label.nextElementSibling.getBoundingClientRect().top;
+          return { left, top, valueTop };
         });
         return {
           ...JSON.parse(panel.dataset.measurements),
@@ -197,12 +198,12 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
     const [initial, longest, nextUnit, fast, fastest, , stalled] = snapshots;
     assert.ok(initialWidth > 0, `${fixtureName}: the panel must be visible before stats arrive`);
     assert.ok(initial.bufferSlots.every(slot => slot.width > 0), `${fixtureName}: buffer slots must be visible`);
-    assert.deepEqual([longest.downloaded, nextUnit.downloaded, nextUnit.speed, fast.speed, fastest.speed, stalled.speed],
+    assert.deepEqual([longest.size, nextUnit.size, nextUnit.speed, fast.speed, fastest.speed, stalled.speed],
       locale === 'ru'
-        ? ['1023.98 КБ', '1 МБ', '1 Мбит/c', '94.07 Мбит/c', '999.99 Мбит/c', '0 бит/c']
-        : ['1023.98 KB', '1 MB', '1 Mbps', '94.07 Mbps', '999.99 Mbps', '0 bps']);
+        ? ['1023.98 КБ / 32 МБ', '1 МБ / 32 МБ', '1 Мбит/c', '94.07 Мбит/c', '999.99 Мбит/c', '0 бит/c']
+        : ['1023.98 KB / 32 MB', '1 MB / 32 MB', '1 Mbps', '94.07 Mbps', '999.99 Mbps', '0 bps']);
     for (const snapshot of snapshots) {
-      const value = `${fixtureName} with ${snapshot.downloaded} at ${snapshot.speed}`;
+      const value = `${fixtureName} with ${snapshot.size} at ${snapshot.speed}`;
       assert.equal(snapshot.width, initialWidth, `${value}: the panel must keep its startup width`);
       assert.deepEqual(snapshot.bufferSlots, initial.bufferSlots, `${value}: buffer slots must stay in place`);
       assert.equal(snapshot.hasOverflow, false, `${value}: buffer sizes and speed must fit their slots`);
@@ -213,7 +214,7 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
     }
     // A stall hides the wait estimate. Compare height while the same stats are visible.
     for (const snapshot of snapshots.slice(1, -1)) {
-      const value = `${fixtureName} with ${snapshot.downloaded} at ${snapshot.speed}`;
+      const value = `${fixtureName} with ${snapshot.size} at ${snapshot.speed}`;
       assert.equal(snapshot.height, initial.height, `${value}: the panel height must stay fixed`);
       assert.equal(snapshot.top, initial.top, `${value}: the panel must stay in place`);
     }
@@ -221,12 +222,15 @@ it('keeps preload stats and buffer values in place as data changes', async t => 
     const [buffer, speed, peers, wait] = labels;
     if (widthPx >= 768) {
       assert.ok(labels.every(label => label.top === buffer.top), `${fixtureName}: wide layout labels must stay in one row`);
+      assert.ok(labels.every(label => label.valueTop === buffer.valueTop), `${fixtureName}: wide layout values must align`);
       continue;
     }
     assert.equal(buffer.left, peers.left, `${fixtureName}: left column labels must align`);
     assert.equal(speed.left, wait.left, `${fixtureName}: right column labels must align`);
     assert.equal(buffer.top, speed.top, `${fixtureName}: first row labels must align`);
     assert.equal(peers.top, wait.top, `${fixtureName}: second row labels must align`);
+    assert.equal(buffer.valueTop, speed.valueTop, `${fixtureName}: first row values must align`);
+    assert.equal(peers.valueTop, wait.valueTop, `${fixtureName}: second row values must align`);
     assert.ok(speed.left > buffer.left && peers.top > buffer.top, `${fixtureName}: labels must form two rows and columns`);
   }
 });

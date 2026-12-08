@@ -494,12 +494,12 @@ export const TRANSLATIONS: Record<string, Record<SupportedLocale, string>> = {
     ru: 'Пул Torst ({mode})',
   },
   torst_preload_connected_peers: {
-    en: 'Connected peers',
-    ru: 'Подключенные пиры',
+    en: 'Peers',
+    ru: 'Пиры',
   },
   torst_preload_estimated_wait: {
-    en: 'Estimated wait',
-    ru: 'Время ожидания',
+    en: 'Wait',
+    ru: 'Время',
   },
   torst_profile_create: {
     en: 'Create Profile',
