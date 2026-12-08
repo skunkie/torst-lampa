@@ -35,10 +35,9 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
       bottom: max(4vh, calc(env(safe-area-inset-bottom, 0px) + 1em));
       left: 0;
       box-sizing: border-box;
-      display: flex;
-      flex-wrap: wrap;
-      justify-content: center;
-      width: max-content;
+      display: grid;
+      grid-template-columns: minmax(0, 2.2fr) minmax(0, 1.4fr) repeat(2, minmax(0, 0.8fr));
+      width: 42em;
       max-width: 92vw;
       padding: 0.5em 0.8em;
       margin: 0 auto;
@@ -50,7 +49,6 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
     }
     .torst-preload-stats__item {
       margin: 0.35em 0.75em;
-      white-space: nowrap;
     }
     .torst-preload-stats dt {
       font-size: 0.8em;
@@ -62,26 +60,43 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
       font-weight: 600;
       font-variant-numeric: tabular-nums;
     }
+    .torst-preload-stats__buffer {
+      display: grid;
+      grid-template-columns: 2.25em minmax(0, 1fr);
+      column-gap: 0.4em;
+    }
+    .torst-preload-stats__buffer-sizes:not([hidden]) {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 0.55em minmax(0, 1fr);
+      column-gap: 0.25em;
+    }
     @media (max-width: 767px) {
       .torst-preload-stats {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, max-content));
-        justify-content: start;
+        grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+        width: 25em;
       }
       .torst-preload-stats__item {
-        white-space: normal;
+        margin-right: 0.4em;
+        margin-left: 0.4em;
+      }
+      .torst-preload-stats__buffer {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      .torst-preload-stats__buffer-sizes:not([hidden]) {
+        min-height: 2.4em;
+        line-height: 1.2;
       }
     }
   `;
 
-  const addStat = (label: string, initialValue?: string) => {
+  const addStat = (label: string, initialContent?: HTMLElement) => {
     const item = document.createElement('div');
     const name = document.createElement('dt');
     const value = document.createElement('dd');
     item.className = 'torst-preload-stats__item';
     name.textContent = label;
-    value.textContent = initialValue ?? '';
-    item.hidden = initialValue === undefined;
+    item.hidden = initialContent === undefined;
+    if (initialContent) value.appendChild(initialContent);
     // Lampa's Element.append shim accepts one child.
     item.appendChild(name);
     item.appendChild(value);
@@ -92,7 +107,23 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
     };
   };
 
-  const showBuffer = addStat(translate('title_buffer', 'Buffer'), '0%');
+  const buffer = document.createElement('span');
+  buffer.className = 'torst-preload-stats__buffer';
+  const percentage = document.createElement('span');
+  percentage.textContent = '0%';
+  const sizes = document.createElement('span');
+  sizes.className = 'torst-preload-stats__buffer-sizes';
+  sizes.hidden = true;
+  const downloadedSize = document.createElement('span');
+  const targetSize = document.createElement('span');
+  const separator = document.createElement('span');
+  separator.textContent = ' / ';
+  sizes.appendChild(downloadedSize);
+  sizes.appendChild(separator);
+  sizes.appendChild(targetSize);
+  buffer.appendChild(percentage);
+  buffer.appendChild(sizes);
+  addStat(translate('title_buffer', 'Buffer'), buffer);
   const showSpeed = addStat(translate('playback_info_speed', 'Download speed'));
   const showPeers = addStat(translate('torst_preload_connected_peers', 'Connected peers'));
   const showEta = addStat(translate('torst_preload_estimated_wait', 'Estimated wait'));
@@ -100,7 +131,10 @@ export function mountPreloadStats(): ((stats: PreloadStats) => void) | undefined
 
   return ({ completedBytes, downloadRateBytesPerSecond, etaSeconds, peerCount, progressPercent, targetBytes }) => {
     const { bytesToSize } = Lampa.Utils;
-    showBuffer(`${Math.round(progressPercent)}% · ${bytesToSize(completedBytes)} / ${bytesToSize(targetBytes)}`);
+    percentage.textContent = Math.round(progressPercent) + '% ';
+    downloadedSize.textContent = bytesToSize(completedBytes);
+    targetSize.textContent = bytesToSize(targetBytes);
+    sizes.hidden = false;
     showSpeed(downloadRateBytesPerSecond ? bytesToSize(downloadRateBytesPerSecond * 8, true) : `0 ${translate('speed_bit', 'bps')}`);
     showPeers(String(peerCount));
     showEta(etaSeconds === null ? undefined : formatEta(etaSeconds));

@@ -31,6 +31,10 @@ class TestElement {
   public appendChild(child: TestElement): void {
     this.children.push(child);
   }
+
+  public visibleText(): string {
+    return this.hidden ? '' : this.textContent + this.children.map(child => child.visibleText()).join('');
+  }
 }
 
 function mockStatsPanel(t: TestContext): () => Record<string, string> {
@@ -50,7 +54,7 @@ function mockStatsPanel(t: TestContext): () => Record<string, string> {
   });
   return () => {
     assert.ok(panel);
-    return Object.fromEntries(panel.children.filter(item => !item.hidden).map(item => item.children.map(child => child.textContent)));
+    return Object.fromEntries(panel.children.filter(item => !item.hidden).map(item => item.children.map(child => child.visibleText())));
   };
 }
 
@@ -824,8 +828,8 @@ describe('PreloadModal', () => {
       assert.equal(isLoadingStopped, true);
       const peersLabel = getTestTranslation('torst_preload_connected_peers');
       const waitLabel = getTestTranslation('torst_preload_estimated_wait');
-      const initialStats = { Buffer: '20% · 5000000 B / 25000000 B', 'Download speed': '10000000 bps', [peersLabel]: '3' };
-      const bufferingStats = { ...initialStats, Buffer: '30% · 7500000 B / 25000000 B', [peersLabel]: '4' };
+      const initialStats = { Buffer: '20% 5000000 B / 25000000 B', 'Download speed': '10000000 bps', [peersLabel]: '3' };
+      const bufferingStats = { ...initialStats, Buffer: '30% 7500000 B / 25000000 B', [peersLabel]: '4' };
       assert.deepEqual(snapshots[0], initialStats);
       assert.deepEqual(snapshots[5], { ...bufferingStats, [waitLabel]: '~33 s' });
       assert.deepEqual(snapshots[6], { ...bufferingStats, [waitLabel]: '~33 s' });
@@ -855,7 +859,7 @@ describe('PreloadModal', () => {
       assert.equal(await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 }), false);
       assert.deepEqual(formatSize.mock.calls.map(call => call.arguments), [[1024], [4096], [320000, true]]);
       assert.deepEqual(readStats(), {
-        Buffer: '25% · 1024 B / 4096 B',
+        Buffer: '25% 1024 B / 4096 B',
         'Download speed': '320 Kbps',
         [getTestTranslation('torst_preload_connected_peers')]: '1',
       });
