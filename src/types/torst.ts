@@ -97,15 +97,24 @@ export interface PreloadRequest {
   playbackFraction?: number
 }
 
-export interface PreloadResponse {
-  active_peers?: number,
-  completed_bytes?: number,
-  download_rate?: number,
-  preloadId?: string,
-  status: 'evicted' | 'failed' | 'idle' | 'preloading' | 'queued' | 'ready',
-  target_bytes?: number,
-  total_peers?: number
+export interface PreloadStatistics {
+  download_rate_bytes_per_second: number,
+  peer_count: number
 }
+
+export type PreloadResponse = {
+  completed_bytes: number,
+  preloadId: string,
+  status: 'evicted' | 'failed' | 'preloading' | 'queued' | 'ready',
+  target_bytes: number,
+  torrent_statistics: PreloadStatistics
+} | {
+  preloadId?: never,
+  status: 'evicted'
+} | {
+  preloadId?: never,
+  status: 'idle'
+};
 
 export interface AccessTokenResponse {
   expires_at: string | null,

@@ -11,6 +11,9 @@ import { PreloadResponse, TorstInstance } from '../types/torst';
 // a wider budget until the first bytes arrive.
 const COLD_START_TIMEOUT_MS = 120000;
 const STALL_TIMEOUT_MS = 30000;
+const ETA_WINDOW_MS = 5000;
+const MAX_ETA_SECONDS = 600;
+const READY_PROGRESS_PERCENT = 95;
 
 // A client error answers the same way on every retry, except for the statuses that ask the
 // client to come back later.
@@ -32,11 +35,8 @@ function shouldStopRetrying(error: unknown): boolean {
 
 export class PreloadModal {
   public static calculateProgress(
-    preloadResponse: Partial<PreloadResponse>
+    { completed_bytes: completedBytes, target_bytes: targetBytes }: { completed_bytes: number, target_bytes: number }
   ): number {
-    const completedBytes = preloadResponse.completed_bytes ?? 0;
-    const targetBytes = preloadResponse.target_bytes ?? 0;
-
     let progress = 0;
     if (targetBytes > 0) {
       progress = (completedBytes * 100) / targetBytes;
@@ -80,6 +80,7 @@ export class PreloadModal {
       let pollingTimeout: ReturnType<typeof setTimeout> | null = null;
       let pendingStart: Promise<unknown> | null = null;
       let preloadId: string | undefined;
+      const etaSamples: Array<{ atMs: number, completedBytes: number }> = [];
 
       const cleanup = () => {
         signal?.removeEventListener('abort', handleCancel);
@@ -121,9 +122,12 @@ export class PreloadModal {
 
       // Returns true once the preload has settled, either ready or given up by the instance.
       const processPreloadResponse = (preloadResponse: PreloadResponse): boolean => {
-        if (preloadResponse.preloadId) preloadId = preloadResponse.preloadId;
-        // The instance never resumes a failed or evicted preload, and both still report the
-        // progress they had made, so this must win over the progress threshold below.
+        if (preloadResponse.preloadId && preloadResponse.preloadId !== preloadId) {
+          preloadId = preloadResponse.preloadId;
+          etaSamples.length = 0;
+        }
+        if (preloadResponse.status === 'idle') return false;
+        // Terminal states take precedence over the readiness threshold.
         if (preloadResponse.status === 'failed' || preloadResponse.status === 'evicted') {
           isStopped = true;
           cleanup();
@@ -141,47 +145,58 @@ export class PreloadModal {
 
         const progress = PreloadModal.calculateProgress(preloadResponse);
 
-        if (preloadResponse.status === 'ready' || progress >= 95) {
+        if (preloadResponse.status === 'ready' || progress >= READY_PROGRESS_PERCENT) {
           isStopped = true;
           cleanup();
           resolve(true);
           return true;
         }
 
-        const completedBytes = preloadResponse.completed_bytes ?? 0;
+        const nowMs = Date.now();
+        const { completed_bytes: completedBytes, target_bytes: targetBytes, torrent_statistics: statistics } = preloadResponse;
         if (completedBytes > lastCompletedBytes || progress > lastProgress) {
           lastCompletedBytes = completedBytes;
           lastProgress = progress;
-          lastProgressAtMs = Date.now();
+          lastProgressAtMs = nowMs;
           hasTransferStarted = true;
         }
 
-        const downloadRateBytesPerSecond = preloadResponse.download_rate ?? 0;
-        const speedMbps = Math.max(0, downloadRateBytesPerSecond) * 8 / 1000000;
-        const formattedSpeed = `${speedMbps.toFixed(2)} ${translate('speed_mb', 'Mbit/s')}`;
-        const targetBytes = preloadResponse.target_bytes ?? 0;
-        const bufferSize = typeof Lampa !== 'undefined' && Lampa.Utils
-          ? Lampa.Utils.bytesToSize(completedBytes) + (targetBytes > 0 ? ` / ${Lampa.Utils.bytesToSize(targetBytes)}` : '')
-          : '';
-
-        const activePeerCount = preloadResponse.active_peers ?? 0;
-        const totalPeerCount = preloadResponse.total_peers ?? 0;
-
-        const activePeers = parseInt(String(activePeerCount), 10);
-        const totalPeers = parseInt(String(totalPeerCount || activePeers || 0), 10);
+        const activePeers = statistics.peer_count;
 
         // Peers still arriving is the only sign of life a torrent has before its first bytes,
         // so it counts as forward movement during the opening wait.
         if (!hasTransferStarted && activePeers > lastPeerCount) {
-          lastProgressAtMs = Date.now();
+          lastProgressAtMs = nowMs;
         }
         lastPeerCount = Math.max(lastPeerCount, activePeers);
 
+        // The torrent rate can include other transfers. Use this preload's own byte movement.
+        const latestSample = etaSamples[etaSamples.length - 1];
+        if (latestSample && (completedBytes < latestSample.completedBytes || nowMs < latestSample.atMs)) {
+          etaSamples.length = 0;
+        }
+        // Keep the sample at or just before the window boundary to include quiet polls.
+        while (etaSamples.length > 1 && etaSamples[1].atMs <= nowMs - ETA_WINDOW_MS) {
+          etaSamples.shift();
+        }
+        let etaSeconds = null;
+        const baseline = etaSamples[0];
+        if (baseline && nowMs - baseline.atMs >= ETA_WINDOW_MS && completedBytes > baseline.completedBytes) {
+          const remainingBytes = targetBytes * READY_PROGRESS_PERCENT / 100 - completedBytes;
+          const elapsedSeconds = (nowMs - baseline.atMs) / 1000;
+          const seconds = remainingBytes * elapsedSeconds / (completedBytes - baseline.completedBytes);
+          if (seconds > 0 && seconds <= MAX_ETA_SECONDS) etaSeconds = seconds;
+        }
+        etaSamples.push({ atMs: nowMs, completedBytes });
+
         if (typeof Lampa !== 'undefined' && Lampa.Loading) {
+          const downloadRateBytesPerSecond = statistics.download_rate_bytes_per_second;
           Lampa.Loading.setProgress(progress, {
             active_peers: activePeers,
-            speed: [bufferSize, formattedSpeed].filter(Boolean).join(' · '),
-            total_peers: totalPeers,
+            eta: etaSeconds,
+            preload_size: targetBytes,
+            preloaded: completedBytes,
+            speed: downloadRateBytesPerSecond ? Lampa.Utils.bytesToSize(downloadRateBytesPerSecond * 8, true) : '0.0',
           });
         }
 
@@ -251,13 +266,11 @@ export class PreloadModal {
         pendingStart = startRequest;
         startRequest.then(initialPreloadResponse => {
           pendingStart = null;
-          preloadId = initialPreloadResponse?.preloadId;
+          preloadId = initialPreloadResponse.preloadId;
           if (isStopped) return;
           lastProgressAtMs = Date.now();
-          if (initialPreloadResponse) {
-            const isSettled = processPreloadResponse(initialPreloadResponse);
-            if (isSettled) return;
-          }
+          const isSettled = processPreloadResponse(initialPreloadResponse);
+          if (isSettled) return;
           next(update);
         }).catch(error => {
           pendingStart = null;

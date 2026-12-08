@@ -11,6 +11,18 @@ import { PreloadRequest, PreloadResponse, TorstInstance } from '../src/types/tor
 import { PreloadModal } from '../src/ui/preload-modal';
 import { createTestLanguage, getTestTranslation } from './support/translations';
 
+const DOWNLOAD_STATUS = {
+  completed_bytes: 0,
+  status: 'preloading' as const,
+  target_bytes: 1024,
+  torrent_statistics: { download_rate_bytes_per_second: 0, peer_count: 0 },
+};
+const READY_STATUS = {
+  ...DOWNLOAD_STATUS,
+  completed_bytes: DOWNLOAD_STATUS.target_bytes,
+  status: 'ready' as const,
+};
+
 describe('PreloadModal', () => {
   let respond: typeof fetch;
   const originalLampa = (globalThis as any).Lampa;
@@ -29,7 +41,9 @@ describe('PreloadModal', () => {
         method,
       });
       if (!response.ok) throw new TorstApiError('Preload rejected', response.status);
-      return { preloadId: 'prl_test', ...await response.json() } as PreloadResponse;
+      if (method === 'DELETE') return { status: 'idle' };
+      const data = await response.json();
+      return { ...DOWNLOAD_STATUS, preloadId: 'prl_test', ...data };
     };
     mock.method(TorstApi, 'startPreload', async (_instance: TorstInstance, _hash: string, request: PreloadRequest) => dispatch('POST', request));
     mock.method(TorstApi, 'getPreload', async () => dispatch('GET'));
@@ -58,9 +72,8 @@ describe('PreloadModal', () => {
 
   describe('calculateProgress', () => {
     it('calculates progress from completed_bytes and target_bytes correctly', () => {
-      const preloadResponse: PreloadResponse = {
+      const preloadResponse = {
         completed_bytes: 25000000,
-        status: 'preloading',
         target_bytes: 50000000,
       };
       assert.equal(PreloadModal.calculateProgress(preloadResponse), 50);
@@ -79,15 +92,13 @@ describe('PreloadModal', () => {
     });
 
     it('returns 0 for negative, NaN, or zero values', () => {
-      assert.equal(PreloadModal.calculateProgress({ status: 'idle' }), 0);
+      assert.equal(PreloadModal.calculateProgress({ completed_bytes: -1, target_bytes: 100 }), 0);
       assert.equal(PreloadModal.calculateProgress({
         completed_bytes: 0,
-        status: 'idle',
         target_bytes: 0,
       }), 0);
       assert.equal(PreloadModal.calculateProgress({
         completed_bytes: NaN,
-        status: 'idle',
         target_bytes: 100,
       }), 0);
     });
@@ -112,7 +123,7 @@ describe('PreloadModal', () => {
       assert.equal(await waiting, false);
       assert.equal(stop.mock.callCount(), 1);
       assert.equal(cancel.mock.callCount(), 0);
-      finish({ preloadId: 'recovery-preload', status: 'ready' });
+      finish({ ...READY_STATUS, preloadId: 'recovery-preload' });
       await new Promise(resolve => setImmediate(resolve));
       assert.equal(cancel.mock.callCount(), 1);
       assert.equal((TorstApi.startPreload as any).mock.callCount(), 1);
@@ -120,11 +131,11 @@ describe('PreloadModal', () => {
 
     it('follows a renewed preload ID on later status reads', async () => {
       mock.timers.enable({ apis: ['setTimeout'] });
-      mock.method(TorstApi, 'startPreload', async () => ({ preloadId: 'first', status: 'preloading' as const }));
+      mock.method(TorstApi, 'startPreload', async () => ({ ...DOWNLOAD_STATUS, preloadId: 'first' }));
       let calls = 0;
       const reads = mock.method(TorstApi, 'getPreload', async () => ++calls === 1
-        ? { preloadId: 'renewed', status: 'preloading' as const }
-        : { preloadId: 'renewed', status: 'ready' as const });
+        ? { ...DOWNLOAD_STATUS, preloadId: 'renewed' }
+        : { ...READY_STATUS, preloadId: 'renewed' });
       try {
         const ready = PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 });
         await new Promise(resolve => setImmediate(resolve));
@@ -155,7 +166,7 @@ describe('PreloadModal', () => {
       (globalThis as any).Lampa.Loading.stop = () => { stopCount++; };
       respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
         methods.push(init?.method || 'GET');
-        return new Response(JSON.stringify({ status: 'ready' }));
+        return Response.json(READY_STATUS);
       };
 
       assert.equal(await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 }), true);
@@ -208,7 +219,7 @@ describe('PreloadModal', () => {
       }
     });
 
-    it('keeps waiting through a cold start that reports no progress yet', async () => {
+    it('extends the cold-start window when peers connect before any bytes arrive', async () => {
       const originalDateNow = Date.now;
       const originalSetTimeout = globalThis.setTimeout;
       let currentTimeMs = 0;
@@ -225,17 +236,17 @@ describe('PreloadModal', () => {
 
       respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
         if (init?.method === 'POST') {
-          return new Response(JSON.stringify({ status: 'idle' }), { status: 200 });
+          return new Response(JSON.stringify({ status: 'queued' }), { status: 200 });
         }
         pollCount++;
-        // A cold torrent needs time to discover peers, so nothing moves for
-        // well past the window a stalled transfer is given.
-        currentTimeMs += 10000;
+        // The first peer arrives at 100 seconds and buys time past the 120-second window.
+        currentTimeMs += 20000;
         if (pollCount < 8) {
           return new Response(JSON.stringify({
             completed_bytes: 0,
-            status: 'idle',
+            status: 'queued',
             target_bytes: 1000,
+            torrent_statistics: { download_rate_bytes_per_second: 0, peer_count: pollCount >= 5 ? 1 : 0 },
           }), { status: 200 });
         }
         return new Response(JSON.stringify({
@@ -275,7 +286,7 @@ describe('PreloadModal', () => {
         if (init?.method === 'POST') {
           // The creation response can be delayed by the network.
           currentTimeMs += 90000;
-          return new Response(JSON.stringify({ status: 'idle' }), { status: 200 });
+          return new Response(JSON.stringify({ status: 'queued' }), { status: 200 });
         }
         if (init?.method === 'DELETE') {
           return new Response(null, { status: 204 });
@@ -287,7 +298,7 @@ describe('PreloadModal', () => {
         // bytes only land on the second one.
         return new Response(JSON.stringify({
           completed_bytes: pollCount < 2 ? 0 : 1000,
-          status: pollCount < 2 ? 'idle' : 'ready',
+          status: pollCount < 2 ? 'queued' : 'ready',
           target_bytes: 1000,
         }), { status: 200 });
       };
@@ -408,7 +419,7 @@ describe('PreloadModal', () => {
             return new Response(JSON.stringify({ completed_bytes: 40, status: 'evicted', target_bytes: 100 }), { status: 200 });
           }
           pollCount++;
-          return new Response(JSON.stringify({ status: 'ready' }), { status: 200 });
+          return Response.json(READY_STATUS);
         };
 
         const result = await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 });
@@ -483,7 +494,7 @@ describe('PreloadModal', () => {
         let attempts = 0;
         mock.method(TorstApi, 'startPreload', async () => {
           if (++attempts === 1) throw new AuthenticationError('Unavailable', 503);
-          return { status: 'ready' as const };
+          return { ...READY_STATUS, preloadId: 'prl_test' };
         });
         assert.equal(await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 }), true);
         assert.equal(attempts, 2);
@@ -599,7 +610,7 @@ describe('PreloadModal', () => {
 
       respond = async (_input: RequestInfo | URL, init?: RequestInit) => {
         if (init?.method === 'POST') {
-          return new Response(JSON.stringify({ status: 'idle' }), { status: 200 });
+          return new Response(JSON.stringify({ status: 'queued' }), { status: 200 });
         }
         if (init?.method === 'DELETE') {
           cancelRequested = true;
@@ -608,7 +619,7 @@ describe('PreloadModal', () => {
         currentTimeMs += 130000;
         return new Response(JSON.stringify({
           completed_bytes: 0,
-          status: 'idle',
+          status: 'queued',
           target_bytes: 1000,
         }), { status: 200 });
       };
@@ -668,7 +679,7 @@ describe('PreloadModal', () => {
       }
     });
 
-    it('treats increasing preloaded_bytes as progress for stall detection', async () => {
+    it('polls for readiness after a slow preload creation returns buffered data', async () => {
       const originalDateNow = Date.now;
       const originalSetTimeout = globalThis.setTimeout;
       let currentTimeMs = 0;
@@ -710,17 +721,15 @@ describe('PreloadModal', () => {
       }
     });
 
-    it('shows Lampa.Loading, updates progress and speed from PreloadResponse, and resolves true when ready', async () => {
+    it('reports native buffer fields and estimates the wait across quiet polls', async ({ mock: testMock }) => {
+      testMock.timers.enable({ apis: ['Date', 'setTimeout'] });
       let isLoadingStarted = false;
       let isLoadingStopped = false;
-      let lastProgress = 0;
-      let lastStats: any = null;
+      let pollCount = 0;
+      const updates: Array<{ detail: unknown, percent: number }> = [];
 
       (globalThis as any).Lampa.Loading = {
-        setProgress: (percent: number, data?: any) => {
-          lastProgress = percent;
-          lastStats = data;
-        },
+        setProgress: (percent: number, detail?: unknown) => { updates.push({ detail, percent }); },
         start: (_onCancel: () => void, _text?: string, data?: any) => {
           isLoadingStarted = true;
           assert.equal(data.media.title, 'Sample Movie');
@@ -739,35 +748,30 @@ describe('PreloadModal', () => {
           assert.equal(body.file_index, 0);
           assert.equal(body.file_path, 'movie.mkv');
           assert.equal(body.playbackFraction, 0.4);
-          // startPreload response: initial preloading state with download_rate and peer stats
           return new Response(JSON.stringify({
-            active_peers: 3,
-            completed_bytes: 10000000,
-            download_rate: 1250000,
+            completed_bytes: 5000000,
             status: 'preloading',
-            target_bytes: 50000000,
-            total_peers: 8,
+            target_bytes: 25000000,
+            torrent_statistics: { download_rate_bytes_per_second: 1250000, peer_count: 3 },
           }), {
             headers: { 'Content-Type': 'application/json' },
             status: 200,
           });
         }
 
-        // On next poll, return ready
+        const isReady = ++pollCount === 10;
         return new Response(JSON.stringify({
-          active_peers: 3,
-          completed_bytes: 50000000,
-          download_rate: 0,
-          status: 'ready',
-          target_bytes: 50000000,
-          total_peers: 8,
+          completed_bytes: isReady ? 25000000 : pollCount < 4 ? 5000000 : 7500000,
+          status: isReady ? 'ready' : 'preloading',
+          target_bytes: 25000000,
+          torrent_statistics: { download_rate_bytes_per_second: 1250000, peer_count: 4 },
         }), {
           headers: { 'Content-Type': 'application/json' },
           status: 200,
         });
       };
 
-      const result = await PreloadModal.waitUntilReady(
+      const waiting = PreloadModal.waitUntilReady(
         testInstance,
         'hash123',
         { index: 0, path: 'movie.mkv' },
@@ -775,20 +779,28 @@ describe('PreloadModal', () => {
         0.4
       );
 
-      assert.equal(result, true);
+      for (let poll = 0; poll < 10; poll++) {
+        await new Promise(resolve => setImmediate(resolve));
+        testMock.timers.tick(1000);
+      }
+
+      assert.equal(await waiting, true);
       assert.equal(isLoadingStarted, true);
       assert.equal(isLoadingStopped, true);
-      assert.equal(lastProgress, 20); // 10MB of 50MB from initial startPreload
-      assert.equal(lastStats.active_peers, 3);
-      assert.equal(lastStats.total_peers, 8);
-      assert.equal(lastStats.speed, '10000000 B / 50000000 B · 10.00 Mbit/s');
+      const initialDetail = { active_peers: 3, eta: null, preload_size: 25000000, preloaded: 5000000, speed: '10000000 bps' };
+      const bufferingDetail = { ...initialDetail, active_peers: 4, eta: 32.5, preloaded: 7500000 };
+      assert.deepEqual(updates[0], { detail: initialDetail, percent: 20 });
+      assert.deepEqual(updates[5], { detail: bufferingDetail, percent: 30 });
+      assert.deepEqual(updates[6], { detail: bufferingDetail, percent: 30 });
+      assert.deepEqual(updates[9], { detail: { ...bufferingDetail, eta: null }, percent: 30 });
     });
 
-    it('shows loaded bytes and zero speed while the target size is unknown', async () => {
+    it('passes slow download speeds to Lampa’s native formatter in bits per second', async () => {
       let cancel: () => void = () => {};
-      let visibleStats: any;
+      let visibleStats: unknown;
+      const formatSpeed = mock.method(Lampa.Utils, 'bytesToSize', () => '320 Kbps');
       (globalThis as any).Lampa.Loading = {
-        setProgress: (_percent: number, stats: any) => {
+        setProgress: (_percent: number, stats: unknown) => {
           visibleStats = stats;
           queueMicrotask(cancel);
         },
@@ -797,10 +809,16 @@ describe('PreloadModal', () => {
       };
       respond = async (_input: RequestInfo | URL, init?: RequestInit) => init?.method === 'DELETE'
         ? new Response(null, { status: 204 })
-        : new Response(JSON.stringify({ completed_bytes: 1024, status: 'preloading' }));
+        : Response.json({
+          completed_bytes: 1024,
+          status: 'preloading',
+          target_bytes: 4096,
+          torrent_statistics: { download_rate_bytes_per_second: 40000, peer_count: 1 },
+        });
 
       assert.equal(await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 }), false);
-      assert.equal(visibleStats.speed, '1024 B · 0.00 Mbit/s');
+      assert.deepEqual(formatSpeed.mock.calls.map(call => call.arguments), [[320000, true]]);
+      assert.deepEqual(visibleStats, { active_peers: 1, eta: null, preload_size: 4096, preloaded: 1024, speed: '320 Kbps' });
     });
 
     it('cancels preload and resolves false when user cancels loading', async () => {

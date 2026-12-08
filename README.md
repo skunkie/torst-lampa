@@ -26,7 +26,7 @@ Torst is unreleased and in active development. The plugin targets its current AP
   - **Automatic Failover**: If an active instance becomes unresponsive, traffic seamlessly shifts to the next best available instance.
 - **Preload Buffering Before Playback**:
   - Initiates streaming preloading via `POST /api/v1/torrents/{torrent_id}/files/{file_id}/preloads`.
-  - Displays real-time progress, buffered size vs. target size, download speed, and connected peers.
+  - Uses the progress and statistics Torst returns with each preload response. Lampa shows the buffered and target sizes, torrent download speed, and connected peers. It also shows an estimated wait when recent buffer progress supports one.
   - Automatically hands off to `Lampa.Player.play()` once the buffer threshold is reached.
 - **Sidebar Torst Torrents (Library)**:
   - Adds a dedicated **Torst** entry to Lampa's sidebar menu, backed by its own self-contained `torst_torrents` browser component (native TorrServer's `mytorrents` view is left untouched, and is instead hidden in "Always Torst" mode).
@@ -107,7 +107,7 @@ The client follows the contract in [Torst's OpenAPI document](https://github.com
 
 Torst stores file progress in seconds for each profile. The plugin saves positions reported by the player. For external players that report nothing, it reads Torst's per-file viewing resource after returning to Lampa; Torst supplies an estimate in seconds from the file's seek index and stream activity. The plugin does not calculate positions from downloaded bytes or a catalog runtime. Torst's download directory is configured on the instance; the plugin does not edit it.
 
-Library reads keep Lampa's native transport when available. Listing revalidation uses the instance's ETag when the transport exposes it; otherwise the listing is fetched again without a conditional header. Browser requests need a reachable instance with the appropriate allowed host and a proxy or deployment that permits Lampa's origin. Expose the `ETag` response header for changes to settings, storage, and profile names, and for estimated file-progress saves. Cross-origin progress writes also need permission to send the `If-Match` and `If-None-Match` request headers. Torrent file downloads, poster downloads, and authenticated avatar requests also need to permit requests from the client. The plugin checks whether Android's native HTTP bridge honors explicit HTTP methods and uses it for PATCH, PUT, and DELETE when supported. Builds whose bridge only sends GET and POST use the browser transport for those methods and require the same cross-origin access.
+Library reads keep Lampa's native transport when available. Listing revalidation uses the instance's ETag when the transport exposes it; otherwise the listing is fetched again without a conditional header. Browser requests need a reachable instance with the appropriate allowed host and a proxy or deployment that permits Lampa's origin. Expose the `ETag` response header for changes to settings, storage, and profile names, and for estimated file-progress saves. Cross-origin progress writes also need permission to send the `If-Match` and `If-None-Match` request headers. Torrent file downloads, poster downloads, and authenticated avatar requests also need to permit requests from the client. On Android, the plugin sends PATCH, PUT, and DELETE directly through Lampa's current native HTTP bridge with explicit methods.
 
 ---
 

@@ -27,6 +27,8 @@ const RESOURCE = {
   title: 'Sintel',
 };
 const FILE = { id: 'fil_test', path: ['Sintel', 'Sintel.mkv'], size_bytes: 1024 };
+const PRELOAD_STATISTICS = { download_rate_bytes_per_second: 0, peer_count: 0 };
+
 function json(data: unknown, status = 200, headers?: HeadersInit): Response {
   return new Response(JSON.stringify(data), { headers, status });
 }
@@ -122,7 +124,7 @@ describe('Torst API contract', () => {
             assert.equal(resource.searchParams.get('retention'), 'any');
             success(JSON.stringify({ items: [{ ...RESOURCE, retention: 'temporary' }], links: {} }));
           } else if (resource.pathname.endsWith('/files')) success(JSON.stringify({ items: [FILE], links: {} }));
-          else if (resource.pathname.endsWith('/preloads')) success(JSON.stringify({ completed_bytes: 1024, id: `prl_${creationCount}`, state: 'ready', target_bytes: 1024 }));
+          else if (resource.pathname.endsWith('/preloads')) success(JSON.stringify({ completed_bytes: 1024, id: `prl_${creationCount}`, state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }));
           else success(JSON.stringify({ ...RESOURCE, retention: 'temporary' }));
         }
         public silent() { assert.fail('Native Android transport must handle this flow'); }
@@ -341,7 +343,9 @@ describe('Torst API contract', () => {
   });
 
   it('creates, reads, and deletes a per-file preload and maps transfer statistics', async () => {
+    const targetBytes = 1024;
     let preloadState = 'downloading';
+    let statistics = { download_rate_bytes_per_second: 1024, peer_count: 4 };
     const calls: string[] = [];
     globalThis.fetch = async (input, options) => {
       const path = new URL(String(input)).pathname;
@@ -349,22 +353,34 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (path.endsWith('/statistics')) return json({ download_rate_bytes_per_second: 1024, peer_count: 4 });
       if (options?.method === 'DELETE') return new Response(null, { status: 204 });
       if (options?.method === 'POST') assert.deepEqual(JSON.parse(String(options.body)), { expires_in_seconds: 300 });
-      return json({ completed_bytes: 256, id: 'prl_test', state: preloadState, target_bytes: 1024 }, options?.method === 'POST' ? 201 : 200);
+      return json({
+        completed_bytes: preloadState === 'ready' ? targetBytes : 256,
+        id: 'prl_test',
+        state: preloadState,
+        target_bytes: targetBytes,
+        torrent_statistics: statistics,
+      }, options?.method === 'POST' ? 201 : 200);
     };
     const started = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
     assert.equal(started.status, 'preloading');
-    assert.equal(started.download_rate, 1024);
-    assert.equal(started.active_peers, 4);
+    assert.ok('torrent_statistics' in started);
+    assert.deepEqual(started.torrent_statistics, { download_rate_bytes_per_second: 1024, peer_count: 4 });
+    statistics = { download_rate_bytes_per_second: 2048, peer_count: 6 };
+    const polled = await TorstApi.getPreload(INSTANCE, HASH, started.preloadId);
+    assert.ok('torrent_statistics' in polled);
+    assert.deepEqual(polled.torrent_statistics, { download_rate_bytes_per_second: 2048, peer_count: 6 });
     preloadState = 'ready';
-    assert.equal((await TorstApi.getPreload(INSTANCE, HASH)).status, 'ready');
+    const ready = await TorstApi.getPreload(INSTANCE, HASH);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.completed_bytes, targetBytes);
     await TorstApi.cancelPreload(INSTANCE, HASH);
     assert.deepEqual(await TorstApi.getPreload(INSTANCE, HASH), { status: 'idle' });
     assert.ok(calls.includes(`POST ${FILE_PATH}/preloads`));
     assert.ok(calls.includes(`GET ${FILE_PATH}/preloads/prl_test`));
     assert.ok(calls.includes(`DELETE ${FILE_PATH}/preloads/prl_test`));
+    assert.equal(calls.filter(call => call.endsWith('/statistics')).length, 0);
   });
 
   it('deletes by resource ID and invalidates the hash lookup', async () => {
@@ -1032,8 +1048,8 @@ describe('Torst API contract', () => {
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json(RESOURCE);
         if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-        if (options?.method === 'POST') return json({ completed_bytes: 1024, id: `prl_${++creationCount}`, state: 'ready', target_bytes: 1024 }, 201);
-        if (path.endsWith('/preloads/prl_2') && options?.method !== 'DELETE') return json({ completed_bytes: 1024, id: 'prl_2', state: 'ready', target_bytes: 1024 });
+        if (options?.method === 'POST') return json({ completed_bytes: 1024, id: `prl_${++creationCount}`, state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
+        if (path.endsWith('/preloads/prl_2') && options?.method !== 'DELETE') return json({ completed_bytes: 1024, id: 'prl_2', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
         assert.equal(options?.method, 'DELETE');
         deletionCount++;
         if (isCleanupDelayed) return new Promise<Response>(resolve => { finishCleanup = resolve; });
@@ -1063,10 +1079,17 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (path.endsWith('/statistics')) return json({});
       assert.equal(options?.method, 'POST', 'a failed preload needs no further cleanup requests');
       const id = `prl_${++creationCount}`;
-      return json({ completed_bytes: 0, id, state: creationCount === 1 ? 'failed' : 'ready', target_bytes: 1024 }, 201);
+      const isFirst = creationCount === 1;
+      const targetBytes = 1024;
+      return json({
+        completed_bytes: isFirst ? 0 : targetBytes,
+        id,
+        state: isFirst ? 'failed' : 'ready',
+        target_bytes: targetBytes,
+        torrent_statistics: PRELOAD_STATISTICS,
+      }, 201);
     };
     assert.equal((await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 })).status, 'failed');
     assert.equal((await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 })).preloadId, 'prl_2');
@@ -1081,10 +1104,9 @@ describe('Torst API contract', () => {
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json(RESOURCE);
         if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-        if (path.endsWith('/statistics')) return json({});
         if (options?.method === 'DELETE') { deletionCount++; throw new TypeError('Browser CORS blocked'); }
         assert.equal(options?.method, 'POST');
-        return json({ completed_bytes: 0, id: 'prl_ended', state, target_bytes: 1024 }, 201);
+        return json({ completed_bytes: 0, id: 'prl_ended', state, target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       };
       const ended = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
       await TorstApi.cancelPreload(INSTANCE, HASH, ended.preloadId);
@@ -1101,7 +1123,7 @@ describe('Torst API contract', () => {
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json(RESOURCE);
         if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-        if (options?.method === 'POST') return json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024 }, 201);
+        if (options?.method === 'POST') return json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
         if (options?.method === 'DELETE') { deletionCount++; return new Response(null, { status: 204 }); }
         return new Response(null, { status });
       };
@@ -1122,7 +1144,7 @@ describe('Torst API contract', () => {
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
       if (options?.method === 'POST') return ++creationCount === 1
-        ? json({ completed_bytes: 1024, id: 'prl_first', state: 'ready', target_bytes: 1024 }, 201)
+        ? json({ completed_bytes: 1024, id: 'prl_first', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201)
         : new Response(null, { status: 409 });
       assert.equal(options?.method, 'DELETE');
       deletedPreloadPaths.push(path);
@@ -1146,7 +1168,6 @@ describe('Torst API contract', () => {
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json({ ...RESOURCE, file_count: 2 });
         if (path.endsWith('/files')) return json({ items: [FILE, { ...FILE, id: 'fil_second' }], links: {} });
-        if (path.endsWith('/statistics')) return json({ peer_count: 1 });
         if (options?.method === 'DELETE') {
           const id = path.split('/').pop() as string;
           operations.push(`delete ${id}`);
@@ -1155,13 +1176,13 @@ describe('Torst API contract', () => {
           return new Response(null, { status: 204 });
         }
         if (path.includes('/preloads/') && (!options?.method || options.method === 'GET')) {
-          return json({ completed_bytes: 1024, id: path.split('/').pop(), state: 'ready', target_bytes: 1024 });
+          return json({ completed_bytes: 1024, id: path.split('/').pop(), state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
         }
         assert.equal(options?.method, 'POST');
         const id = `prl_${++nextId}`;
         active.add(id);
         operations.push(`create ${id}`);
-        return json({ completed_bytes: 1024, id, state: 'ready', target_bytes: 1024 }, 201);
+        return json({ completed_bytes: 1024, id, state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       };
       const firstRequest = TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
       if (!concurrent) await firstRequest;
@@ -1185,16 +1206,15 @@ describe('Torst API contract', () => {
       if (url.pathname === '/api/v1/torrents') return json({ items: [{ ...RESOURCE, info_hashes: [{ algorithm: 'sha1', value: hash }] }], links: {} });
       if (url.pathname === TORRENT_PATH) return json(RESOURCE);
       if (url.pathname.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (url.pathname.endsWith('/statistics')) return json({});
       if (options?.method === 'DELETE') {
         operations.push(`delete ${url.hostname}`);
         return new Response(null, { status: 404 });
       }
       if (url.pathname.includes('/preloads/') && (!options?.method || options.method === 'GET')) {
-        return json({ completed_bytes: 1024, id: url.pathname.split('/').pop(), state: 'ready', target_bytes: 1024 });
+        return json({ completed_bytes: 1024, id: url.pathname.split('/').pop(), state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
       }
       operations.push(`create ${url.hostname}`);
-      return json({ completed_bytes: 1024, id: `prl_${++nextId}`, state: 'ready', target_bytes: 1024 }, 201);
+      return json({ completed_bytes: 1024, id: `prl_${++nextId}`, state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
     };
     await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
     const other = { ...INSTANCE, id: 'other', url: 'http://other.test' };
@@ -1211,9 +1231,8 @@ describe('Torst API contract', () => {
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json(RESOURCE);
         if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-        if (path.endsWith('/statistics')) return json({});
         payload = JSON.parse(String(options?.body));
-        return json({ completed_bytes: 0, id: 'prl_resume', state: 'downloading', target_bytes: 1024 }, 201);
+        return json({ completed_bytes: 0, id: 'prl_resume', state: 'downloading', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       };
       await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0, playbackFraction: fraction });
       assert.deepEqual(payload, fraction && fraction > 0 && fraction < 1
@@ -1229,7 +1248,6 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [{ ...RESOURCE, observed_state: 'paused' }], links: {} });
       if (path === TORRENT_PATH) return json({ ...RESOURCE, observed_state: 'paused' });
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (path.endsWith('/statistics')) return json({});
       if (path.endsWith('/configuration')) {
         operations.push(options?.method || 'GET');
         if (options?.method === 'PATCH') {
@@ -1239,7 +1257,7 @@ describe('Torst API contract', () => {
         return json({}, 200, { ETag: '"cfg-paused"' });
       }
       operations.push(options?.method || 'GET');
-      return json({ completed_bytes: 0, id: 'prl_started', state: 'downloading', target_bytes: 1024 }, 201);
+      return json({ completed_bytes: 0, id: 'prl_started', state: 'downloading', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
     };
     await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
     assert.deepEqual(operations, ['GET', 'PATCH', 'POST']);
@@ -1355,14 +1373,13 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (path.endsWith('/statistics')) return json({});
       if (options?.method === 'DELETE') assert.fail('An expired preload has already released its reservations');
       if (options?.method === 'POST') {
         payloads.push(JSON.parse(String(options.body)));
-        return json({ completed_bytes: 256, id: `prl_${++creationCount}`, state: 'downloading', target_bytes: 1024 }, 201);
+        return json({ completed_bytes: 256, id: `prl_${++creationCount}`, state: 'downloading', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       }
       assert.equal(++statusReadCount, 1, 'an expired preload should not be read again before renewal');
-      return json({ completed_bytes: 512, id: 'prl_1', state: 'expired', target_bytes: 1024 });
+      return json({ completed_bytes: 512, id: 'prl_1', state: 'expired', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
     };
     const started = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0, playbackFraction: 0.5 });
     const renewed = await TorstApi.getPreload(INSTANCE, HASH, started.preloadId);
@@ -1379,35 +1396,33 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (path.endsWith('/statistics')) return json({});
-      if (options?.method === 'POST') return json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024 }, 201);
+      if (options?.method === 'POST') return json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       if (++statusReadCount === 1) return new Promise<Response>(resolve => { finishOlderRead = resolve; });
-      return json({ completed_bytes: 1024, id: 'prl_one', state: 'failed', target_bytes: 1024 });
+      return json({ completed_bytes: 1024, id: 'prl_one', state: 'failed', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
     };
     const preload = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
     const olderRead = TorstApi.getPreload(INSTANCE, HASH, preload.preloadId);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal((await TorstApi.getPreload(INSTANCE, HASH, preload.preloadId)).status, 'failed');
-    finishOlderRead(json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024 }));
+    finishOlderRead(json({ completed_bytes: 1024, id: 'prl_one', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }));
     assert.deepEqual(await olderRead, { status: 'evicted' });
   });
 
   for (const endReason of ['failure', 'cancellation']) {
-    it(`discards active status after ${endReason} while transfer statistics are loading`, async () => {
-      let statisticsReadCount = 0;
+    it(`discards active status after ${endReason} while a preload read is pending`, async () => {
+      let statusReadCount = 0;
       let hasFailed = false;
-      let finishStatistics!: (response: Response) => void;
+      let finishStatus!: (response: Response) => void;
       globalThis.fetch = async (input, options) => {
         const path = new URL(String(input)).pathname;
         if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
         if (path === TORRENT_PATH) return json(RESOURCE);
         if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
         if (options?.method === 'DELETE') return new Response(null, { status: 204 });
-        if (path.endsWith('/statistics')) {
-          if (++statisticsReadCount === 2) return new Promise<Response>(resolve => { finishStatistics = resolve; });
-          return json({});
+        if (options?.method !== 'POST' && ++statusReadCount === 1) {
+          return new Promise<Response>(resolve => { finishStatus = resolve; });
         }
-        return json({ completed_bytes: 256, id: 'prl_one', state: hasFailed ? 'failed' : 'downloading', target_bytes: 1024 }, options?.method === 'POST' ? 201 : 200);
+        return json({ completed_bytes: 256, id: 'prl_one', state: hasFailed ? 'failed' : 'downloading', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, options?.method === 'POST' ? 201 : 200);
       };
       const preload = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
       const olderRead = TorstApi.getPreload(INSTANCE, HASH, preload.preloadId);
@@ -1416,7 +1431,7 @@ describe('Torst API contract', () => {
         hasFailed = true;
         assert.equal((await TorstApi.getPreload(INSTANCE, HASH, preload.preloadId)).status, 'failed');
       } else await TorstApi.cancelPreload(INSTANCE, HASH, preload.preloadId);
-      finishStatistics(json({}));
+      finishStatus(json({ completed_bytes: 256, id: 'prl_one', state: 'downloading', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }));
       assert.deepEqual(await olderRead, { status: 'evicted' });
     });
   }
@@ -1430,16 +1445,16 @@ describe('Torst API contract', () => {
       if (path === '/api/v1/torrents') return json({ items: [RESOURCE], links: {} });
       if (path === TORRENT_PATH) return json(RESOURCE);
       if (path.endsWith('/files')) return json({ items: [FILE], links: {} });
-      if (options?.method === 'POST') return json({ completed_bytes: 1024, id: `prl_${++creationCount}`, state: 'ready', target_bytes: 1024 }, 201);
+      if (options?.method === 'POST') return json({ completed_bytes: 1024, id: `prl_${++creationCount}`, state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }, 201);
       if (options?.method === 'DELETE') return new Response(null, { status: 204 });
-      if (++statusReadCount > 1) return json({ completed_bytes: 1024, id: 'prl_1', state: 'ready', target_bytes: 1024 });
+      if (++statusReadCount > 1) return json({ completed_bytes: 1024, id: 'prl_1', state: 'ready', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS });
       return new Promise(resolve => { complete = resolve; });
     };
     const first = await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
     const pending = TorstApi.getPreload(INSTANCE, HASH, first.preloadId);
     await new Promise(resolve => setImmediate(resolve));
     await TorstApi.startPreload(INSTANCE, HASH, { file_index: 0 });
-    complete(json({ completed_bytes: 1024, id: first.preloadId, state: 'expired', target_bytes: 1024 }));
+    complete(json({ completed_bytes: 1024, id: first.preloadId, state: 'expired', target_bytes: 1024, torrent_statistics: PRELOAD_STATISTICS }));
     assert.deepEqual(await pending, { status: 'evicted' });
     assert.equal(creationCount, 2);
   });

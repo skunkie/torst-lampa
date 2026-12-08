@@ -61,7 +61,7 @@ it('reuses a torrent on repeat playback when Android omits conflict details', as
       sendJson({ items: [torrent], links: {} });
     }
     else if (request.method === 'GET' && requestPath.includes('/preloads/')) {
-      sendJson({ completed_bytes: 16, id: requestPath.split('/').pop(), state: 'ready', target_bytes: 16 });
+      sendJson({ completed_bytes: 16, id: requestPath.split('/').pop(), state: 'ready', target_bytes: 16, torrent_statistics: { download_rate_bytes_per_second: 0, peer_count: 0 } });
     }
     else if (request.method === 'GET' && requestPath.endsWith('/files')) sendJson({ items: [{ id: 'fil_one', path: ['Sintel.mkv'], size_bytes: 1024 }], links: {} });
     else {
@@ -75,7 +75,7 @@ it('reuses a torrent on repeat playback when Android omits conflict details', as
         if (activePreloads.size >= 4) { response.writeHead(409).end(); return; }
         const id = `prl_${++preloadCount}`;
         activePreloads.add(`${requestPath}/${id}`);
-        sendJson({ completed_bytes: 16, id, state: 'ready', target_bytes: 16 });
+        sendJson({ completed_bytes: 16, id, state: 'ready', target_bytes: 16, torrent_statistics: { download_rate_bytes_per_second: 0, peer_count: 0 } });
       }
       else if (request.method === 'PUT' && requestPath.endsWith('/progress/fil_one')) {
         void (async () => {

@@ -7,6 +7,7 @@ import {
   FileViewing,
   PreloadRequest,
   PreloadResponse,
+  PreloadStatistics,
   ProgressUpdate,
   TitleProgress,
   Torrent,
@@ -103,12 +104,8 @@ interface TorstPreload {
   completed_bytes: number,
   id: string,
   state: 'downloading' | 'expired' | 'failed' | 'queued' | 'ready',
-  target_bytes: number
-}
-
-interface TorstStatistics {
-  download_rate_bytes_per_second: number,
-  peer_count: number
+  target_bytes: number,
+  torrent_statistics: PreloadStatistics
 }
 
 interface OwnedPreload {
@@ -966,28 +963,23 @@ export class TorstApi {
       path: `${path}/preloads/${encodeURIComponent(data.id)}`,
       request: { ...request },
     });
-    return this.preloadStatus(instance, hash, data);
+    return this.preloadStatus(data);
   }
 
-  private static async preloadStatus(instance: TorstInstance, hash: string, preload: TorstPreload): Promise<PreloadResponse> {
-    const torrent = await this.findTorrent(instance, hash);
-    const stats = preload.state === 'ready' ? undefined
-      : await this.request<TorstStatistics>(instance, `/api/v1/torrents/${encodeURIComponent(torrent.id as string)}/statistics`, { timeoutMs: 1500 }).then(result => result.data).catch(() => undefined);
+  private static preloadStatus(preload: TorstPreload): PreloadResponse {
     return {
-      active_peers: stats?.peer_count,
       completed_bytes: preload.completed_bytes,
-      download_rate: stats?.download_rate_bytes_per_second,
       preloadId: preload.id,
       status: preload.state === 'expired' ? 'evicted' : preload.state === 'downloading' ? 'preloading' : preload.state,
       target_bytes: preload.target_bytes,
-      total_peers: stats?.peer_count,
+      torrent_statistics: preload.torrent_statistics,
     };
   }
 
   public static async getPreload(instance: TorstInstance, hash: string, preloadId?: string): Promise<PreloadResponse> {
     const key = this.cacheKey(instance, hash);
     const preload = this.preloads.get(key);
-    if (!preload) return { status: preloadId ? 'evicted' : 'idle' };
+    if (!preload) return preloadId ? { status: 'evicted' } : { status: 'idle' };
     if (preloadId && preload.id !== preloadId) return { status: 'evicted' };
     let data: TorstPreload;
     try {
@@ -1001,9 +993,7 @@ export class TorstApi {
     if (preload.hasEnded && !hasResponseEnded) return { status: 'evicted' };
     preload.hasEnded ||= hasResponseEnded;
     if (data.state === 'expired') return this.queuePreload(instance, hash, preload.request, preload.id);
-    const preloadResponse = await this.preloadStatus(instance, hash, data);
-    if (this.preloads.get(key) !== preload || (preload.hasEnded && !hasResponseEnded)) return { status: 'evicted' };
-    return preloadResponse;
+    return this.preloadStatus(data);
   }
 
   private static async deletePreload(instance: TorstInstance, key: string, preload: OwnedPreload): Promise<void> {
