@@ -6,6 +6,7 @@ import { AuthenticationError } from '../api/auth';
 import { PreloadStartUnconfirmedError, TorstApi, TorstApiError } from '../api/torst';
 import { translate } from '../lang/translations';
 import { PreloadResponse, TorstInstance } from '../types/torst';
+import { mountPreloadStats } from './preload-stats';
 
 // Peer discovery can take longer than a transfer stall, so the opening wait gets
 // a wider budget until the first bytes arrive.
@@ -113,11 +114,12 @@ export class PreloadModal {
 
       signal?.addEventListener('abort', handleCancel, { once: true });
 
-      // Start Lampa.Loading if available
+      let renderStats: ReturnType<typeof mountPreloadStats>;
       if (typeof Lampa !== 'undefined' && Lampa.Loading) {
         Lampa.Loading.start(handleCancel, '', {
           media: loadingMedia,
         });
+        renderStats = mountPreloadStats();
       }
 
       // Returns true once the preload has settled, either ready or given up by the instance.
@@ -190,13 +192,14 @@ export class PreloadModal {
         etaSamples.push({ atMs: nowMs, completedBytes });
 
         if (typeof Lampa !== 'undefined' && Lampa.Loading) {
-          const downloadRateBytesPerSecond = statistics.download_rate_bytes_per_second;
-          Lampa.Loading.setProgress(progress, {
-            active_peers: activePeers,
-            eta: etaSeconds,
-            preload_size: targetBytes,
-            preloaded: completedBytes,
-            speed: downloadRateBytesPerSecond ? Lampa.Utils.bytesToSize(downloadRateBytesPerSecond * 8, true) : '0.0',
+          Lampa.Loading.setProgress(progress);
+          renderStats?.({
+            completedBytes,
+            downloadRateBytesPerSecond: statistics.download_rate_bytes_per_second,
+            etaSeconds,
+            peerCount: activePeers,
+            progressPercent: progress,
+            targetBytes,
           });
         }
 

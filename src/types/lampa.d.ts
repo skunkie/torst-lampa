@@ -370,15 +370,7 @@ interface LampaInputOptions {
 }
 
 interface LampaLoading {
-  setProgress(percent: number, progressData?: {
-    active_peers?: number,
-    eta?: number | null,
-    preload_size?: number,
-    preloaded?: number,
-    seeders?: number,
-    speed?: string,
-    total_peers?: number
-  }): void,
+  setProgress(percent: number): void,
   start(onCancel: () => void, text?: string, loadingData?: any): void,
   stop(): void
 }

@@ -26,7 +26,7 @@ Torst is unreleased and in active development. The plugin targets its current AP
   - **Automatic Failover**: If an active instance becomes unresponsive, traffic seamlessly shifts to the next best available instance.
 - **Preload Buffering Before Playback**:
   - Initiates streaming preloading via `POST /api/v1/torrents/{torrent_id}/files/{file_id}/preloads`.
-  - Uses the progress and statistics Torst returns with each preload response. Lampa shows the buffered and target sizes, torrent download speed, and connected peers. It also shows an estimated wait when recent buffer progress supports one.
+  - Torst's panel in Lampa's loading screen shows the buffered and target sizes, torrent download speed, and connected peers from each preload response. The panel shows an estimated wait when recent buffer progress supports one.
   - Automatically hands off to `Lampa.Player.play()` once the buffer threshold is reached.
 - **Sidebar Torst Torrents (Library)**:
   - Adds a dedicated **Torst** entry to Lampa's sidebar menu, backed by its own self-contained `torst_torrents` browser component (native TorrServer's `mytorrents` view is left untouched, and is instead hidden in "Always Torst" mode).

@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, describe, it, mock } from 'node:test';
+import { afterEach, beforeEach, describe, it, mock, TestContext } from 'node:test';
 
 import { AuthenticationError } from '../src/api/auth';
 import { PreloadStartUnconfirmedError, TorstApi, TorstApiError } from '../src/api/torst';
@@ -22,6 +22,37 @@ const READY_STATUS = {
   completed_bytes: DOWNLOAD_STATUS.target_bytes,
   status: 'ready' as const,
 };
+
+class TestElement {
+  public children: TestElement[] = [];
+  public hidden = false;
+  public textContent = '';
+
+  public appendChild(child: TestElement): void {
+    this.children.push(child);
+  }
+}
+
+function mockStatsPanel(t: TestContext): () => Record<string, string> {
+  let panel: TestElement | undefined;
+  const nativeStats = { replaceWith: (_style: TestElement, replacement: TestElement) => { panel = replacement; } };
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => new TestElement(),
+      querySelector: (selector: string) => selector === '.media-loading--standalone .media-loading__status' ? nativeStats : null,
+    },
+  });
+  return () => {
+    assert.ok(panel);
+    return Object.fromEntries(panel.children.filter(item => !item.hidden).map(item => item.children.map(child => child.textContent)));
+  };
+}
 
 describe('PreloadModal', () => {
   let respond: typeof fetch;
@@ -51,7 +82,7 @@ describe('PreloadModal', () => {
     (globalThis as any).Lampa = {
       Lang: createTestLanguage(),
       Loading: {
-        setProgress: (_percent: number, _data?: any) => {},
+        setProgress: (_percent: number) => {},
         start: (_onCancel: () => void, _text?: string, _data?: any) => {},
         stop: () => {},
       },
@@ -721,15 +752,16 @@ describe('PreloadModal', () => {
       }
     });
 
-    it('reports native buffer fields and estimates the wait across quiet polls', async ({ mock: testMock }) => {
-      testMock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    it('shows only available Torst stats and estimates the wait across quiet polls', async t => {
+      t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+      const readStats = mockStatsPanel(t);
       let isLoadingStarted = false;
       let isLoadingStopped = false;
       let pollCount = 0;
-      const updates: Array<{ detail: unknown, percent: number }> = [];
+      const updates: number[] = [];
 
       (globalThis as any).Lampa.Loading = {
-        setProgress: (percent: number, detail?: unknown) => { updates.push({ detail, percent }); },
+        setProgress: (percent: number) => { updates.push(percent); },
         start: (_onCancel: () => void, _text?: string, data?: any) => {
           isLoadingStarted = true;
           assert.equal(data.media.title, 'Sample Movie');
@@ -779,31 +811,35 @@ describe('PreloadModal', () => {
         0.4
       );
 
+      assert.deepEqual(readStats(), { Buffer: '0%' });
+      const snapshots: Array<Record<string, string>> = [];
       for (let poll = 0; poll < 10; poll++) {
         await new Promise(resolve => setImmediate(resolve));
-        testMock.timers.tick(1000);
+        snapshots.push(readStats());
+        t.mock.timers.tick(1000);
       }
 
       assert.equal(await waiting, true);
       assert.equal(isLoadingStarted, true);
       assert.equal(isLoadingStopped, true);
-      const initialDetail = { active_peers: 3, eta: null, preload_size: 25000000, preloaded: 5000000, speed: '10000000 bps' };
-      const bufferingDetail = { ...initialDetail, active_peers: 4, eta: 32.5, preloaded: 7500000 };
-      assert.deepEqual(updates[0], { detail: initialDetail, percent: 20 });
-      assert.deepEqual(updates[5], { detail: bufferingDetail, percent: 30 });
-      assert.deepEqual(updates[6], { detail: bufferingDetail, percent: 30 });
-      assert.deepEqual(updates[9], { detail: { ...bufferingDetail, eta: null }, percent: 30 });
+      const peersLabel = getTestTranslation('torst_preload_connected_peers');
+      const waitLabel = getTestTranslation('torst_preload_estimated_wait');
+      const initialStats = { Buffer: '20% · 5000000 B / 25000000 B', 'Download speed': '10000000 bps', [peersLabel]: '3' };
+      const bufferingStats = { ...initialStats, Buffer: '30% · 7500000 B / 25000000 B', [peersLabel]: '4' };
+      assert.deepEqual(snapshots[0], initialStats);
+      assert.deepEqual(snapshots[5], { ...bufferingStats, [waitLabel]: '~33 s' });
+      assert.deepEqual(snapshots[6], { ...bufferingStats, [waitLabel]: '~33 s' });
+      assert.deepEqual(snapshots[9], bufferingStats);
+      assert.equal(updates[0], 20);
+      assert.equal(updates[9], 30);
     });
 
-    it('passes slow download speeds to Lampa’s native formatter in bits per second', async () => {
+    it('passes slow download speeds to Lampa’s native formatter in bits per second', async t => {
+      const readStats = mockStatsPanel(t);
       let cancel: () => void = () => {};
-      let visibleStats: unknown;
-      const formatSpeed = mock.method(Lampa.Utils, 'bytesToSize', () => '320 Kbps');
+      const formatSize = mock.method(Lampa.Utils, 'bytesToSize', (amount: number, speed?: boolean) => speed ? '320 Kbps' : `${amount} B`);
       (globalThis as any).Lampa.Loading = {
-        setProgress: (_percent: number, stats: unknown) => {
-          visibleStats = stats;
-          queueMicrotask(cancel);
-        },
+        setProgress: () => queueMicrotask(cancel),
         start: (onCancel: () => void) => { cancel = onCancel; },
         stop: () => {},
       };
@@ -817,8 +853,12 @@ describe('PreloadModal', () => {
         });
 
       assert.equal(await PreloadModal.waitUntilReady(testInstance, 'hash123', { index: 0 }), false);
-      assert.deepEqual(formatSpeed.mock.calls.map(call => call.arguments), [[320000, true]]);
-      assert.deepEqual(visibleStats, { active_peers: 1, eta: null, preload_size: 4096, preloaded: 1024, speed: '320 Kbps' });
+      assert.deepEqual(formatSize.mock.calls.map(call => call.arguments), [[1024], [4096], [320000, true]]);
+      assert.deepEqual(readStats(), {
+        Buffer: '25% · 1024 B / 4096 B',
+        'Download speed': '320 Kbps',
+        [getTestTranslation('torst_preload_connected_peers')]: '1',
+      });
     });
 
     it('cancels preload and resolves false when user cancels loading', async () => {

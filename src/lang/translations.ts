@@ -493,6 +493,14 @@ export const TRANSLATIONS: Record<string, Record<SupportedLocale, string>> = {
     en: 'Torst Pool ({mode})',
     ru: 'Пул Torst ({mode})',
   },
+  torst_preload_connected_peers: {
+    en: 'Connected peers',
+    ru: 'Подключенные пиры',
+  },
+  torst_preload_estimated_wait: {
+    en: 'Estimated wait',
+    ru: 'Время ожидания',
+  },
   torst_profile_create: {
     en: 'Create Profile',
     ru: 'Создать профиль',
