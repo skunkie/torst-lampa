@@ -145,8 +145,11 @@ npm test
 # Type check TypeScript definitions
 npm run typecheck
 
-# Lint source files with ESLint
+# Check code, spelling, and unused files, exports, and dependencies
 npm run lint
+
+# Run only the Knip checks
+npm run lint:knip
 
 # Auto-fix linting issues
 npm run lint:fix

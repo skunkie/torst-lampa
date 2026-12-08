@@ -8,7 +8,7 @@ import { TorstInstance } from '../types/torst';
 import { deobfuscateCredential, obfuscateCredential } from '../utils/storage-obfuscation';
 import { generateUuid } from '../utils/uuid';
 
-export const STORAGE_KEY_INSTANCES = 'torst_instances';
+const STORAGE_KEY_INSTANCES = 'torst_instances';
 const STORAGE_KEY_MODE = 'torst_selection_mode';
 const STORAGE_KEY_SELECTED = 'torst_selected_instance';
 

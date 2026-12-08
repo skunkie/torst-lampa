@@ -5,7 +5,7 @@
 import { ParsedFileInfo, TorstEpisode } from '../types/torst';
 import { resolveCardKind } from './media-context';
 
-export const VIDEO_EXTENSIONS = ['mp4', 'mkv', 'avi', 'mov', 'm4v', 'ts', 'm2ts', 'webm', 'flv', 'vob'];
+const VIDEO_EXTENSIONS = ['mp4', 'mkv', 'avi', 'mov', 'm4v', 'ts', 'm2ts', 'webm', 'flv', 'vob'];
 
 const EPISODE_PATTERNS: Array<[RegExp, Array<'season' | 'episode'>]> = [
   [/\bs(\d+)\.?ep?(\d+)\b/i, ['season', 'episode']],

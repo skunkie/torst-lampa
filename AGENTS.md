@@ -270,10 +270,11 @@ Before committing any changes, all checks must pass cleanly without warnings or 
   ```bash
   npm run typecheck
   ```
-- **Linting**:
+- **Linting** (ESLint, CSpell, and Knip for unused files, exports, and dependencies):
   ```bash
   npm run lint
   ```
+  Run `npm run lint:knip` to check only with Knip.
   Auto-fix formatting and lint issues where possible:
   ```bash
   npm run lint:fix

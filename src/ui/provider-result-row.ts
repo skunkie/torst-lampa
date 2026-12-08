@@ -6,7 +6,7 @@ import { isTorrentViewed, setTorrentViewed } from '../engine/engine-utils';
 import { ProviderSearchResult } from '../types/provider';
 import { toTemplateText } from '../utils/template-text';
 
-export type MediaTagKind = 'audio' | 'channels' | 'resolution' | 'subtitle' | 'video';
+type MediaTagKind = 'audio' | 'channels' | 'resolution' | 'subtitle' | 'video';
 
 export interface MediaTag {
   kind: MediaTagKind,

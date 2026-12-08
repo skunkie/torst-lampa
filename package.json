@@ -8,8 +8,9 @@
     "bundle": "node build.mjs",
     "coverage": "node --import tsx --test --experimental-test-coverage --test-coverage-exclude=\"tests/**\" --test-coverage-lines=92 --test-coverage-branches=76 --test-coverage-functions=85 \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint src/ tests/ landing/ build-metadata.mjs landing-page.mjs spelling-parser.mjs && npm run lint:spelling",
+    "lint": "eslint src/ tests/ landing/ build-metadata.mjs landing-page.mjs spelling-parser.mjs && npm run lint:spelling && npm run lint:knip",
     "lint:fix": "eslint src/ tests/ landing/ build-metadata.mjs landing-page.mjs spelling-parser.mjs --fix",
+    "lint:knip": "knip",
     "lint:spelling": "cspell lint --no-progress",
     "test": "tsx --test \"tests/**/*.test.ts\""
   },
@@ -29,6 +30,7 @@
     "eslint-plugin-es-x": "^10.0.0",
     "eslint-plugin-perfectionist": "^5.11.0",
     "eslint-plugin-simple-import-sort": "^14.0.0",
+    "knip": "^6.48.0",
     "mdast-util-from-markdown": "^2.1.0",
     "stylelint": "^17.16.0",
     "stylelint-config-recess-order": "^7.8.0",

@@ -147,8 +147,11 @@ npm test
 # Проверить типы TypeScript
 npm run typecheck
 
-# Проверить код с ESLint
+# Проверить код, орфографию, неиспользуемые файлы, экспорты и зависимости
 npm run lint
+
+# Запустить только проверку Knip
+npm run lint:knip
 
 # Автоматически исправить ошибки оформления
 npm run lint:fix

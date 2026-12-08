@@ -57,6 +57,9 @@ Fix ordinary spelling errors instead of adding exceptions.
 For an intentional quotation with different spelling, use a narrowly scoped
 `cspell:disable-next-line` directive.
 
+`npm run lint` also runs Knip to check for unused files, exports, and
+dependencies. Run `npm run lint:knip` to run Knip on its own.
+
 ## Making a change
 
 - **Keep it cohesive.** One change and the refactors and tests it needs make
