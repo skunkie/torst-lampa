@@ -11,6 +11,7 @@ import { FileViewing, TorrentRecoverySource, TorstInstance } from '../types/tors
 import { PreloadModal } from '../ui/preload-modal';
 import { ExternalProgress } from './external-progress';
 import { resolvePosterUrl } from './media-context';
+import { PlaybackProgress } from './playback-progress';
 
 const CHECK_INTERVAL_MS = 5000;
 const READY_TIMEOUT_MS = 120000;
@@ -270,7 +271,7 @@ export class PlaybackRecovery {
     const revision = session.revision;
     const signal = session.abortController.signal;
     const isCurrent = () => this.isCurrent(session) && session.revision === revision && !signal.aborted;
-    const position = this.getPosition(session, item);
+    let position = this.getPosition(session, item);
     await this.check(session);
     if (!isCurrent() || !session.needsRecovery) return;
     const media: LampaMovie = {
@@ -298,6 +299,12 @@ export class PlaybackRecovery {
     if (!isCurrent()) return;
     const index = torrent.files.findIndex(file => file.fileId === item.torstFileId);
     if (index < 0) throw new TorstApiError(translate('torst_recovery_missing_file', 'The played file is no longer available'), 404);
+    const timeline = item.timeline as RecoveryTimeline | undefined;
+    const hasRefreshedResume = session.isExternal && await PlaybackProgress.prepareTitleEstimate(item.timeline, isCurrent, true);
+    if (!isCurrent()) return;
+    if (hasRefreshedResume && timeline) {
+      position = Number(timeline.percent) >= 90 ? undefined : resolvePosition(timeline.time, timeline.duration);
+    }
     const url = await TorstApi.getRecoveredStreamUrl(session.instance, torrent, item.torstFileId);
     if (!isCurrent()) return;
     this.stopLoading(session);
@@ -311,7 +318,7 @@ export class PlaybackRecovery {
       return;
     }
     if (!isCurrent()) return;
-    const stream = await ExternalProgress.getStream(session.instance, torrent.hash, { fileId: item.torstFileId, index, path: torrent.files[index].path }, url);
+    const stream = await ExternalProgress.getStream(session.instance, torrent.hash, { fileId: item.torstFileId, index, path: torrent.files[index].path }, { recoveredUrl: url });
     if (!isCurrent()) { ExternalProgress.release(session.instance, stream.viewing); return; }
     session.torrentHash = torrent.hash;
     if (session.source) session.source.torrent = torrent;
@@ -320,8 +327,7 @@ export class PlaybackRecovery {
     item.url = stream.url;
     session.viewing = stream.viewing;
     ExternalProgress.bind(item, stream.viewing);
-    if (position) {
-      const timeline = item.timeline as RecoveryTimeline | undefined;
+    if (position && !hasRefreshedResume) {
       if (timeline) Object.assign(timeline, { duration: position.durationSeconds, percent: position.positionSeconds / position.durationSeconds * 100, time: position.positionSeconds });
       if (!session.isExternal) session.pendingSeek = position;
     }

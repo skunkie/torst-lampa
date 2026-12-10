@@ -14,9 +14,11 @@ import { resolveMovieContext, resolvePosterUrl } from './media-context';
 import { PlaybackFocus } from './playback-focus';
 import { PlaybackProgress } from './playback-progress';
 import { PlaybackRecovery } from './playback-recovery';
-import { rememberPlayerPlaylist } from './player-playlist';
+import { createPlaylistLoader, initPlayerPlaylist, rememberPlayerPlaylist } from './player-playlist';
+import { resolveTitleProgressKey } from './title-progress';
 
 let playbackGeneration = 0;
+const PLAYLIST_VIEWING_TIMEOUT_MS = 2000;
 
 export async function playSingleVideoFile(
   instance: TorstInstance,
@@ -254,7 +256,7 @@ export async function playTorrentFile(
     : { ...resolvedMovie, img: poster, title };
 
   const fileInfo = resolveFileInfo(playlistItem, historyCard, torrentHash, playlist);
-  if (instance.profileId) await PlaybackProgress.prepare(instance, torrentHash, playlist, historyCard);
+  if (instance.profileId) await PlaybackProgress.prepare(instance, torrentHash, playlist, historyCard, playlistItem.torstFileId);
   if (!isCurrent()) return false;
   const timelineHash = PlaybackProgress.timelineHash(instance, playlistItem.torstFileId, fileInfo.hash);
   const preloadTimeline = Lampa.Timeline ? Lampa.Timeline.view(timelineHash) : undefined;
@@ -310,6 +312,32 @@ export async function playTorrentFile(
     closeModalSafely();
   }
 
+  const switchLoaders = new Map<LampaPlayerItem, ReturnType<typeof createPlaylistLoader>>();
+  const resolvePlaylistStream = async (item: LampaPlayerItem, fileIndex: number, canLaunch: () => boolean): Promise<boolean> => {
+    const isTracked = () => canLaunch() && isCurrent() && ExternalProgress.isTracked(item);
+    if (!isTracked()) return false;
+    try {
+      const resolved = await ExternalProgress.getStream(instance, torrentHash, {
+        fileId: item.torstFileId, index: fileIndex, path: item.path,
+      }, { canCreateViewing: isTracked, viewingTimeoutMs: PLAYLIST_VIEWING_TIMEOUT_MS });
+      if (!isTracked()) {
+        ExternalProgress.release(playbackInstance, resolved.viewing);
+        return false;
+      }
+      const previous = ExternalProgress.getViewing(item);
+      if (previous && previous.id !== resolved.viewing?.id) ExternalProgress.release(playbackInstance, previous);
+      item.url = resolved.url;
+      ExternalProgress.bind(item, resolved.viewing);
+      return true;
+    } catch (error) {
+      if (isTracked()) {
+        Lampa.Player.close?.();
+        Lampa.Noty?.show(translate('torst_noty_error', 'Torst: {msg}', { msg: error instanceof Error ? error.message : String(error) }));
+      }
+      return false;
+    }
+  };
+
   const mappedPlaylist = playlist.map((candidateItem, candidateIndex) => {
     const targetIndex = candidateItem.file_index !== undefined
       ? candidateItem.file_index
@@ -330,29 +358,12 @@ export async function playTorrentFile(
       season: candidateInfo.season,
       timeline: candidateTimeline,
       torrent_hash: torrentHash,
-      url: isCurrentFile
-        ? stream.url
-        : (callback?: () => void) => {
-          ExternalProgress.getStream(instance, torrentHash, {
-            fileId: candidateItem.torstFileId,
-            index: targetIndex,
-            path: candidateItem.path,
-          }).then(resolved => {
-            if (!isCurrent() || !ExternalProgress.isTracked(mappedItem)) {
-              ExternalProgress.release(playbackInstance, resolved.viewing);
-              return;
-            }
-            mappedItem.url = resolved.url;
-            ExternalProgress.bind(mappedItem, resolved.viewing);
-            if (typeof callback === 'function') callback();
-          }).catch((error: unknown) => {
-            if (!isCurrent() || !ExternalProgress.isTracked(mappedItem)) return;
-            Lampa.Player.close?.();
-            Lampa.Noty?.show(translate('torst_noty_error', 'Torst: {msg}', { msg: error instanceof Error ? error.message : String(error) }));
-          });
-        },
+      url: stream.url,
     };
+    const load = createPlaylistLoader(mappedItem, canLaunch => resolvePlaylistStream(mappedItem, targetIndex, canLaunch));
+    if (profileId && candidateItem.torstFileId && resolveTitleProgressKey(historyCard, candidateInfo)) switchLoaders.set(mappedItem, load);
     if (isCurrentFile) ExternalProgress.bind(mappedItem, stream.viewing);
+    else mappedItem.url = load;
     return mappedItem;
   });
 
@@ -376,6 +387,9 @@ export async function playTorrentFile(
       url: stream.url,
     };
     ExternalProgress.bind(playerItem, stream.viewing);
+    if (profileId && playerItem.torstFileId && resolveTitleProgressKey(historyCard, fileInfo)) {
+      switchLoaders.set(playerItem, createPlaylistLoader(playerItem, canLaunch => resolvePlaylistStream(playerItem, fileIndex, canLaunch)));
+    }
     mappedPlaylist.push(playerItem);
   }
 
@@ -391,8 +405,14 @@ export async function playTorrentFile(
   }
   recordWatchedHistory(historyCard, playerItem);
 
+  const refreshProgress = async (item: LampaPlayerItem, canLaunch: () => boolean) => {
+    const isTracked = () => canLaunch() && isCurrent() && ExternalProgress.isTracked(item);
+    await PlaybackProgress.prepareTitleEstimate(item.timeline, isTracked).catch(() => false);
+    return isTracked();
+  };
   if (typeof Lampa !== 'undefined' && Lampa.Player && typeof Lampa.Player.playlist === 'function') {
-    rememberPlayerPlaylist(mappedPlaylist);
+    initPlayerPlaylist();
+    rememberPlayerPlaylist(mappedPlaylist, switchLoaders, refreshProgress);
     Lampa.Player.playlist(mappedPlaylist);
   }
   const handleExternalReturn = () => {
@@ -401,7 +421,7 @@ export async function playTorrentFile(
   };
   ExternalProgress.arm(instance, mappedPlaylist, () => PlaybackRecovery.cancel(), handleExternalReturn);
   PlaybackRecovery.arm(instance, torrentHash, mappedPlaylist, recoverySource, historyCard, returnController, recoveredItem => {
-    rememberPlayerPlaylist(mappedPlaylist);
+    rememberPlayerPlaylist(mappedPlaylist, switchLoaders, refreshProgress);
     Lampa.Player.playlist(mappedPlaylist);
     ExternalProgress.arm(instance, mappedPlaylist, () => PlaybackRecovery.cancel(), handleExternalReturn);
     PlaybackFocus.rearm(mappedPlaylist, () => { Lampa.Controller.toggle(returnController); });

@@ -22,7 +22,8 @@ interface ExternalSession {
   onCompleted?: () => void,
   onReturn?: () => void,
   playlist: LampaPlayerItem[],
-  reportedPositions: Map<LampaPlayerItem, ReportedPosition>
+  reportedPositions: Map<LampaPlayerItem, ReportedPosition>,
+  saveEstimate?: ReturnType<typeof PlaybackProgress.captureExternalSave>
 }
 
 interface PlaybackTimeline {
@@ -58,22 +59,47 @@ export class ExternalProgress {
   private static tickTimer: ReturnType<typeof setInterval> | null = null;
   private static lastTickAtMs = 0;
 
-  public static async getStream(instance: TorstInstance, hash: string, identifier: { fileId?: string, index?: number, path?: string }, recoveredUrl?: string): Promise<{ url: string, viewing?: FileViewing }> {
+  public static async getStream(
+    instance: TorstInstance, hash: string, identifier: { fileId?: string, index?: number, path?: string },
+    options?: { canCreateViewing?: () => boolean, recoveredUrl?: string, viewingTimeoutMs?: number }
+  ): Promise<{ url: string, viewing?: FileViewing }> {
     const original = { ...instance };
     const isUnchanged = () => instance.url === original.url && instance.authType === original.authType && instance.password === original.password;
-    const url = recoveredUrl || await TorstApi.getStreamUrl(instance, hash, identifier);
+    const url = options?.recoveredUrl || await TorstApi.getStreamUrl(instance, hash, identifier);
     if (!isUnchanged()) throw new Error('Instance settings changed during playback');
     if (!identifier.fileId || !Lampa.Player?.listener) return { url };
-    let viewing: FileViewing;
+    let viewing: FileViewing | undefined;
+    let hasTimedOut = false;
+    const deadlineMs = options?.viewingTimeoutMs === undefined ? Infinity : Date.now() + options.viewingTimeoutMs;
+    const canSend = () => !hasTimedOut && Date.now() < deadlineMs && (options?.canCreateViewing?.() ?? true);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      viewing = await TorstApi.createFileViewing(instance, hash, identifier);
+      const pending = TorstApi.createFileViewing(instance, hash, identifier, canSend);
+      viewing = options?.viewingTimeoutMs === undefined ? await pending : await Promise.race([
+        pending.then(created => {
+          if (hasTimedOut) this.release(original, created);
+          else return created;
+        }),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => {
+            hasTimedOut = true;
+            resolve(undefined);
+          }, options.viewingTimeoutMs);
+        }),
+      ]);
     } catch {
       if (!isUnchanged()) throw new Error('Instance settings changed during playback');
       return { url };
+    } finally {
+      clearTimeout(timer);
     }
     if (!isUnchanged()) {
       this.release(original, viewing);
       throw new Error('Instance settings changed during playback');
+    }
+    if (!canSend()) {
+      this.release(original, viewing);
+      return { url };
     }
     if (!viewing || typeof viewing.id !== 'string' || !viewing.id
       || typeof viewing.links?.self !== 'string' || !viewing.links.self.startsWith('/api/v1/')) return { url };
@@ -171,6 +197,8 @@ export class ExternalProgress {
       this.returnTimer = null;
       this.reportingSession = session;
       session.item = item;
+      const timeline = item.timeline as PlaybackTimeline | undefined;
+      session.saveEstimate = session.instance.profileId && timeline ? PlaybackProgress.captureExternalSave(timeline.hash) : undefined;
       session.externalItems.add(item);
       session.reportedPositions.delete(item);
       session.launchRevision++;
@@ -188,6 +216,7 @@ export class ExternalProgress {
       this.stopTimers();
       session.launchRevision++;
       session.item = undefined;
+      session.saveEstimate = undefined;
       session.hasLeftPage = false;
     };
     listener.follow('external', handleExternalLaunch);
@@ -307,7 +336,7 @@ export class ExternalProgress {
         const stillApplies = () => this.isCurrent(session) && session.item === item
           && session.launchRevision === launchRevision && !session.reportedPositions.has(item)
           && (typeof document === 'undefined' || document.visibilityState !== 'hidden');
-        const finished = await PlaybackProgress.saveExternalProgress(timeline.hash, position, duration, stillApplies);
+        const finished = await session.saveEstimate?.(position, duration, stillApplies) ?? true;
         if (!finished && !session.reportedPositions.has(item)) {
           session.hasLeftPage = true;
           return;

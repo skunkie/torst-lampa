@@ -2,18 +2,25 @@
 //
 // SPDX-License-Identifier: MIT
 
-import { FileProgressSnapshot, TorstApi, TorstApiError, TorstRequestCanceledError } from '../api/torst';
+import { FileProgressSnapshot, TitleEstimateProgress, TorstApi, TorstApiError, TorstRequestCanceledError } from '../api/torst';
 import { InstanceManager } from '../instances/instance-manager';
 import { translate } from '../lang/translations';
 import { FileProgress, ProgressUpdate, TitleProgress, Torrent, TorstInstance } from '../types/torst';
 import { resolveFileInfo, selectVideoFiles } from './file-parser';
 import { resolveTitleProgressKey, resolveTitleProgressLookup } from './title-progress';
 
+interface TitleEstimateObservation {
+  etag?: string
+}
+
+type SaveExternalProgress = (positionSeconds: number, durationSeconds: number, stillApplies?: () => boolean) => Promise<boolean>;
+
 interface PendingProgress {
   isEstimate: boolean,
   progress: ProgressUpdate,
   settle?: (finished: boolean) => void,
-  stillApplies?: () => boolean
+  stillApplies?: () => boolean,
+  titleEstimate?: TitleEstimateObservation
 }
 
 interface ProgressBinding {
@@ -22,15 +29,17 @@ interface ProgressBinding {
   hasEstimatedCompletion: boolean,
   instance: TorstInstance,
   instanceUrl: string,
+  isSavingExact?: boolean,
   isServerStateKnown: boolean,
   isViewed: boolean,
   movie: LampaMovie,
   pending?: PendingProgress,
   profileId: string,
   revision: number,
+  savedProgress?: TitleEstimateProgress,
   saving?: Promise<void>,
   timelineHash: number | string,
-  titleBaseline?: string | null,
+  titleEstimate?: TitleEstimateObservation,
   titleKey?: string,
   torrentHash: string,
   unseenResumeSeconds?: number
@@ -52,16 +61,19 @@ export class PlaybackProgress {
     return Lampa.Utils.hash(JSON.stringify(['torst', instance.id, instance.url, instance.profileId, fileId || String(localHash)]));
   }
 
-  private static applyTimeline(hash: number | string, saved?: FileProgress | TitleProgress): void {
+  private static applyTimeline(hash: number | string, saved?: TitleEstimateProgress, playerTimeline?: PlaybackTimeline): void {
     const timeline = Lampa.Timeline?.view(hash);
-    if (!timeline) return;
-    Object.assign(timeline, {
+    if (!timeline && !playerTimeline) return;
+    const position = {
       duration: saved?.duration_seconds || 0,
       hash,
       percent: saved?.viewed ? 100 : (saved?.completion_ratio || 0) * 100,
       time: saved?.position_seconds || 0,
       updated: saved ? Date.parse(saved.updated_at) || 0 : 0,
-    });
+    };
+    if (playerTimeline) Object.assign(playerTimeline, position);
+    if (!timeline) return;
+    Object.assign(timeline, position);
     this.isApplyingServerTimeline = true;
     try {
       Lampa.Timeline.update?.({ ...timeline, received: true });
@@ -71,10 +83,10 @@ export class PlaybackProgress {
   }
 
   private static async readFileProgressList(
-    instance: TorstInstance, profileId: string, torrentHash: string, allowMissing: boolean
+    instance: TorstInstance, profileId: string, torrentHash: string, allowMissing: boolean, signal?: AbortSignal
   ): Promise<FileProgress[] | undefined> {
     try {
-      return await TorstApi.getTorrentProgress(instance, profileId, torrentHash);
+      return await TorstApi.getTorrentProgress(instance, profileId, torrentHash, signal);
     } catch (error) {
       if (!(error instanceof TorstApiError) || error.status !== 404 || !allowMissing) throw error;
       return undefined;
@@ -82,14 +94,14 @@ export class PlaybackProgress {
   }
 
   private static async readProgress(
-    instance: TorstInstance, profileId: string, torrentHash: string, titleLookup: string | undefined, isCurrent: () => boolean
+    instance: TorstInstance, profileId: string, torrentHash: string, titleLookup: string | undefined, isCurrent: () => boolean, signal?: AbortSignal
   ): Promise<{ files?: FileProgress[], titles?: TitleProgress[] } | undefined> {
-    const files = await this.readFileProgressList(instance, profileId, torrentHash, Boolean(titleLookup));
+    const files = await this.readFileProgressList(instance, profileId, torrentHash, Boolean(titleLookup), signal);
     if (!isCurrent()) return undefined;
     let titles: TitleProgress[] | undefined;
     if (titleLookup) {
       try {
-        titles = await TorstApi.getTitleProgress(instance, profileId, titleLookup);
+        titles = await TorstApi.getTitleProgress(instance, profileId, titleLookup, signal);
       } catch (error) {
         // When the torrent’s progress list is unavailable, only the title can supply the viewed mark.
         if (files === undefined) throw error;
@@ -108,6 +120,11 @@ export class PlaybackProgress {
     // Date.parse rounds away the precision Torst uses to order saves within a millisecond.
     const fraction = (at: string) => (at.match(/\.(\d+)/)?.[1] ?? '').padEnd(9, '0');
     return fraction(titleProgress.updated_at) >= fraction(fileProgress.updated_at) ? titleProgress : fileProgress;
+  }
+
+  private static sameResume(previous: TitleEstimateProgress | undefined, saved: TitleEstimateProgress): boolean {
+    return previous?.updated_at === saved.updated_at && previous.duration_seconds === saved.duration_seconds
+      && previous.position_seconds === saved.position_seconds && previous.viewed === saved.viewed;
   }
 
   public static async hydrate(instance: TorstInstance, torrent: Pick<Torrent, 'files' | 'hash'>, movie: LampaMovie = torrent as unknown as LampaMovie): Promise<void> {
@@ -169,6 +186,7 @@ export class PlaybackProgress {
       },
       settle,
       stillApplies,
+      titleEstimate: isEstimate ? binding.titleEstimate : undefined,
     };
     if (!binding.saving) this.startSaving(binding);
   }
@@ -198,6 +216,7 @@ export class PlaybackProgress {
         || candidate.torrentHash !== binding.torrentHash || (!progress.files && !candidate.titleKey)) continue;
       const saved = this.resolveProgress(progress.files ?? [], progress.titles ?? [], candidate.fileId, candidate.titleKey);
       candidate.isViewed ||= saved?.viewed || false;
+      candidate.savedProgress = saved;
       // Playback started without this resume point, so the viewer never had the chance to use it.
       if (saved && !saved.viewed && saved.position_seconds > 0) candidate.unseenResumeSeconds = saved.position_seconds;
       candidate.isServerStateKnown = true;
@@ -228,15 +247,18 @@ export class PlaybackProgress {
       const pending = binding.pending;
       binding.pending = undefined;
       let finished = false;
+      binding.isSavingExact = !pending.isEstimate;
       try {
         finished = await this.saveSample(binding, pending);
       } finally {
+        binding.isSavingExact = false;
         pending.settle?.(finished);
       }
     }
   }
 
-  private static acceptEstimate(binding: ProgressBinding, progress: ProgressUpdate, saved: FileProgress | TitleProgress, canApply: () => boolean): void {
+  private static acceptEstimate(binding: ProgressBinding, progress: ProgressUpdate, saved: TitleEstimateProgress, canApply: () => boolean): void {
+    binding.savedProgress = saved;
     binding.unseenResumeSeconds = undefined;
     if (canApply()) {
       binding.hasEstimatedCompletion ||= progress.position_seconds / progress.duration_seconds >= 0.9;
@@ -291,33 +313,38 @@ export class PlaybackProgress {
     }
   }
 
-  private static async saveTitleEstimate(binding: ProgressBinding, titleKey: string, progress: ProgressUpdate, canApply: () => boolean): Promise<boolean> {
+  private static async saveTitleEstimate(
+    binding: ProgressBinding, titleKey: string, observation: TitleEstimateObservation | undefined,
+    progress: ProgressUpdate, canApply: () => boolean
+  ): Promise<boolean> {
     const { fileId, instance, profileId, torrentHash } = binding;
+    const ownsObservation = () => binding.titleEstimate === observation;
+    if (!ownsObservation()) return false;
+    const etag = observation?.etag;
+    if (!etag) return true;
+    const canWrite = () => ownsObservation() && canApply();
     try {
-      const saved = await TorstApi.saveTitleProgress(instance, profileId, titleKey, torrentHash, fileId, progress, {
-        canWrite: canApply,
-        ifUnchanged: {
-          file_updated_at: binding.fileBaseline ?? null,
-          title_updated_at: binding.titleBaseline ?? null,
-        },
-      });
-      if (!saved) return false;
-      binding.titleBaseline = saved.updated_at;
-      this.acceptEstimate(binding, progress, saved, canApply);
+      const saved = await TorstApi.saveTitleEstimate(instance, profileId, titleKey, torrentHash, fileId, progress, etag, canWrite);
+      if (!ownsObservation()) return false;
+      observation.etag = saved.etag;
+      this.acceptEstimate(binding, progress, saved.progress, canWrite);
       return true;
     } catch (error) {
-      if (error instanceof TorstApiError && error.status === 409 && canApply()) {
+      if (error instanceof TorstApiError && error.status === 412 && canWrite()) {
         try {
           const titles = await TorstApi.getTitleProgress(instance, profileId, titleKey);
-          if (!canApply()) return false;
+          if (!canWrite()) return false;
           const files = await this.readFileProgressList(instance, profileId, torrentHash, true);
-          if (!canApply()) return false;
-          this.applyTimeline(binding.timelineHash, this.resolveProgress(files ?? [], titles, fileId, titleKey));
+          if (!canWrite()) return false;
+          observation.etag = undefined;
+          binding.savedProgress = this.resolveProgress(files ?? [], titles, fileId, titleKey);
+          binding.isViewed = binding.savedProgress?.viewed ?? false;
+          this.applyTimeline(binding.timelineHash, binding.savedProgress);
           binding.hasEstimatedCompletion = false;
           return true;
         } catch {}
       }
-      if (!(error instanceof TorstRequestCanceledError) && canApply()) this.reportSaveFailure();
+      if (!(error instanceof TorstRequestCanceledError) && canWrite()) this.reportSaveFailure();
       return false;
     }
   }
@@ -333,16 +360,18 @@ export class PlaybackProgress {
       const revision = binding.revision;
       const canApply = () => this.isCurrent(binding) && binding.revision === revision && (stillApplies?.() ?? true);
       if (!canApply()) return false;
-      return titleKey ? this.saveTitleEstimate(binding, titleKey, progress, canApply) : this.saveFileEstimate(binding, progress, canApply);
+      return titleKey
+        ? this.saveTitleEstimate(binding, titleKey, pending.titleEstimate, progress, canApply)
+        : this.saveFileEstimate(binding, progress, canApply);
     }
 
     let title: TitleProgress | undefined;
     if (titleKey) {
       try {
         title = await TorstApi.saveTitleProgress(instance, profileId, titleKey, torrentHash, fileId, progress);
-        binding.titleBaseline = title.updated_at;
         binding.unseenResumeSeconds = undefined;
         binding.isViewed ||= title.viewed;
+        binding.savedProgress = title;
       } catch {
         if (this.isCurrent(binding)) this.reportSaveFailure();
       }
@@ -354,6 +383,7 @@ export class PlaybackProgress {
         binding.fileBaseline = saved.updated_at;
         binding.unseenResumeSeconds = undefined;
         binding.isViewed ||= saved.viewed;
+        binding.savedProgress = saved;
       } catch (error) {
         if (this.isCurrent(binding) && !(title && error instanceof TorstApiError && error.status === 404)) this.reportSaveFailure();
       }
@@ -361,7 +391,10 @@ export class PlaybackProgress {
     return true;
   }
 
-  public static async prepare(instance: TorstInstance, torrentHash: string, playlist: LampaPlaylistItem[], movie: LampaMovie): Promise<void> {
+  public static async prepare(
+    instance: TorstInstance, torrentHash: string, playlist: LampaPlaylistItem[], movie: LampaMovie,
+    initialFileId = playlist[0]?.torstFileId
+  ): Promise<void> {
     const generation = ++this.generation;
     await this.flush();
     if (generation !== this.generation) return;
@@ -374,6 +407,14 @@ export class PlaybackProgress {
     for (const item of playlist) {
       if (item.torstFileId) this.applyTimeline(this.timelineHash(instance, item.torstFileId, resolveFileInfo(item, movie, torrentHash, playlist).hash));
     }
+    const initialItem = playlist.find(item => item.torstFileId === initialFileId);
+    const initialTitle = initialItem && resolveTitleProgressKey(movie, resolveFileInfo(initialItem, movie, torrentHash, playlist));
+    // Observe the revisions before reading the resume state. A later progress
+    // write may invalidate the tag, but it must never be hidden behind a newer tag.
+    const estimateEtag = initialFileId && initialTitle
+      ? await TorstApi.readTitleEstimateEtag(instance, profileId, initialTitle, torrentHash, initialFileId).catch(() => undefined)
+      : undefined;
+    if (!isCurrent()) return;
     let progress: Awaited<ReturnType<typeof this.readProgress>>;
     try {
       progress = await this.readProgress(instance, profileId, torrentHash, resolveTitleProgressLookup(movie), isCurrent);
@@ -404,12 +445,58 @@ export class PlaybackProgress {
         movie,
         profileId,
         revision: 0,
+        savedProgress: saved,
         timelineHash,
-        titleBaseline: progress?.titles && (progress.titles.find(entry => entry.title_key === titleKey)?.updated_at ?? null),
+        titleEstimate: estimateEtag && progress?.titles && item.torstFileId === initialFileId ? { etag: estimateEtag } : undefined,
         titleKey,
         torrentHash,
       });
     }
+  }
+
+  public static async prepareTitleEstimate(playerTimeline: unknown, isPlaybackCurrent: () => boolean, isRecovery = false): Promise<boolean> {
+    const timeline = playerTimeline as PlaybackTimeline | undefined;
+    if (typeof timeline?.hash !== 'number' && typeof timeline?.hash !== 'string') return false;
+    const hash = String(timeline.hash);
+    const binding = this.bindings.get(hash);
+    if (!binding?.titleKey || !isPlaybackCurrent() || !this.isCurrent(binding)) return false;
+    const observation: TitleEstimateObservation = {};
+    binding.titleEstimate = observation;
+    const revision = binding.revision;
+    const isCurrent = () => isPlaybackCurrent() && this.bindings.get(hash) === binding
+      && binding.titleEstimate === observation && binding.revision === revision && this.isCurrent(binding);
+    const { fileId, instance, profileId, titleKey, torrentHash } = binding;
+    const refreshed = await TorstApi.withProgressRefreshDeadline(async signal => {
+      const canRead = () => !signal.aborted && isCurrent();
+      const exactSaves = [...this.bindings.values()].filter(candidate => candidate.instance === instance
+        && candidate.profileId === profileId && candidate.titleKey === titleKey
+        && (candidate.isSavingExact || candidate.pending?.isEstimate === false));
+      if (exactSaves.length) await Promise.all(exactSaves.map(candidate => candidate.saving));
+      if (!canRead()) return;
+      const etag = await TorstApi.readTitleEstimateEtag(instance, profileId, titleKey, torrentHash, fileId, signal);
+      if (!canRead()) return;
+      const progress = await this.readProgress(instance, profileId, torrentHash, titleKey, canRead, signal);
+      if (progress?.titles && canRead()) return { etag, files: progress.files ?? [], titles: progress.titles };
+    }).catch(() => undefined);
+    if (!refreshed || !isCurrent()) return false;
+
+    const saved = this.resolveProgress(refreshed.files, refreshed.titles, fileId, titleKey);
+    const hasChanged = saved ? !this.sameResume(binding.savedProgress, saved) : binding.savedProgress !== undefined;
+    // Keep an observed recovery position when the server's resume point is the
+    // same as before the interrupted playback.
+    const shouldApply = !isRecovery || hasChanged;
+    binding.isServerStateKnown = true;
+    if (!isRecovery || hasChanged) {
+      binding.isViewed = saved?.viewed ?? false;
+      binding.hasEstimatedCompletion = false;
+    }
+    binding.savedProgress = saved;
+    observation.etag = refreshed.etag;
+    if (shouldApply) {
+      binding.unseenResumeSeconds = undefined;
+      this.applyTimeline(timeline.hash, saved, timeline);
+    }
+    return shouldApply;
   }
 
   public static async flush(): Promise<void> {
@@ -429,11 +516,17 @@ export class PlaybackProgress {
     if (binding) this.recordProgress(binding, positionSeconds, durationSeconds);
   }
 
-  public static saveExternalProgress(hash: number | string, positionSeconds: number, durationSeconds: number, stillApplies?: () => boolean): Promise<boolean> {
-    const binding = this.bindings.get(String(hash));
-    // A failed initial title read cannot supply a safe version for this playback.
-    if (!binding || (binding.titleKey && binding.titleBaseline === undefined)) return Promise.resolve(true);
-    return new Promise(resolve => this.recordProgress(binding, positionSeconds, durationSeconds, true, stillApplies, resolve));
+  public static captureExternalSave(hash: number | string): SaveExternalProgress {
+    const key = String(hash);
+    const binding = this.bindings.get(key);
+    const observation = binding?.titleEstimate;
+    const hadEtagAtLaunch = Boolean(observation?.etag);
+    return (positionSeconds, durationSeconds, stillApplies) => {
+      if (!binding) return Promise.resolve(true);
+      if (this.bindings.get(key) !== binding || binding.titleEstimate !== observation) return Promise.resolve(false);
+      if (binding.titleKey && (!hadEtagAtLaunch || !observation?.etag)) return Promise.resolve(true);
+      return new Promise(resolve => this.recordProgress(binding, positionSeconds, durationSeconds, true, stillApplies, resolve));
+    };
   }
 
   public static resetForTesting(): void {

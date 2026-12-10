@@ -442,6 +442,7 @@ interface LampaNamespace {
   Player: LampaPlayer,
   PlayerPlaylist?: {
     get(): unknown[],
+    listener: LampaListener,
     set(playlist: unknown[]): void
   },
   PlayerVideo?: LampaPlayerVideo,

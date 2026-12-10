@@ -9,6 +9,7 @@ import { AuthenticationError } from '../src/api/auth';
 import { TorstApi, TorstApiError } from '../src/api/torst';
 import { ExternalProgress } from '../src/engine/external-progress';
 import { PlaybackFocus } from '../src/engine/playback-focus';
+import { PlaybackProgress } from '../src/engine/playback-progress';
 import { PlaybackRecovery } from '../src/engine/playback-recovery';
 import { playTorrentFile } from '../src/engine/playback-session';
 import { resetPlayerPlaylistForTesting } from '../src/engine/player-playlist';
@@ -106,6 +107,7 @@ describe('playback restart recovery', () => {
   });
   afterEach(() => {
     PlaybackFocus.resetForTesting();
+    PlaybackProgress.resetForTesting();
     resetPlayerPlaylistForTesting();
     PlaybackRecovery.resetForTesting();
     ExternalProgress.resetForTesting();
@@ -199,6 +201,70 @@ describe('playback restart recovery', () => {
       assert.equal(played, handed[0]);
       (played.timeline as any).handler(50, 200, 400);
       assert.equal(timelineReports, 1);
+    });
+  }
+
+  for (const resumeState of ['unchanged', 'newer', 'deleted']) {
+    it(`uses the new server’s ETag after external recovery (${resumeState} progress)`, async () => {
+      hasRestarted = false;
+      const lampa = (globalThis as any).Lampa;
+      let played!: LampaPlayerItem;
+      let plays = 0;
+      lampa.Storage = { field: () => 'continue' };
+      lampa.Utils = { hash: (text: string) => text };
+      lampa.Timeline.view = (timelineHash: number | string) => ({ handler: () => {}, hash: timelineHash });
+      lampa.Player.playlist = () => {};
+      lampa.Player.callback = () => {};
+      lampa.Player.play = (current: LampaPlayerItem) => {
+        plays++;
+        played = current;
+        player.emit('create', { data: current });
+        player.emit('external', current);
+      };
+      mock.method(TorstApi, 'getStreamUrl', async () => 'http://torst.test/api/v1/torrents/trr_old/files/fil_one/content');
+      mock.method(TorstApi, 'createFileViewing', async () => hasRestarted ? freshViewing : oldViewing);
+      mock.method(TorstApi, 'getFileViewing', async (_instance: TorstInstance, viewing: FileViewing) => {
+        if (viewing.id === freshViewing.id) return { ...freshViewing, position_seconds: 300, streaming: false };
+        if (hasRestarted) throw new TorstApiError('Viewing expired', 404);
+        return oldViewing;
+      });
+      const original = {
+        completion_ratio: 0.25, duration_seconds: 400, file_id: 'fil_one', position_seconds: 100,
+        updated_at: '2026-10-25T10:00:00Z', viewed: false, viewed_at: null,
+      };
+      const latest = { ...original, completion_ratio: 0.65, position_seconds: 260, updated_at: '2026-10-25T10:30:00Z' };
+      mock.method(TorstApi, 'getTorrentProgress', async () => {
+        if (!hasRestarted || resumeState === 'unchanged') return [original];
+        return resumeState === 'deleted' ? [] : [latest];
+      });
+      mock.method(TorstApi, 'getTitleProgress', async () => []);
+      const read = mock.method(TorstApi, 'readTitleEstimateEtag', async () => hasRestarted ? '"after-restart"' : '"before-restart"');
+      const save = mock.method(TorstApi, 'saveTitleEstimate', async (...args: Parameters<typeof TorstApi.saveTitleEstimate>) => {
+        if (args[6] !== '"after-restart"') throw new TorstApiError('Stale ETag', 412);
+        return { etag: '"after-save"', progress: { ...latest, ...args[5] } };
+      });
+
+      assert.equal(await playTorrentFile(instance, hash, 0, item, [item], { id: 123 }), true);
+      mock.timers.tick(5000);
+      await settle();
+      hasRestarted = true;
+      await returnFromPlayer();
+      assert.ok(menu);
+      menu.onSelect(menu.items[0]);
+      await settle();
+
+      assert.equal(plays, 2);
+      assert.equal(new URL(played.url as string).searchParams.get('viewing_id'), freshViewing.id);
+      const expectedResume = resumeState === 'newer' ? 260 : resumeState === 'deleted' ? 0 : 200;
+      assert.equal((played.timeline as any).time, expectedResume);
+      assert.equal((PreloadModal.waitUntilReady as any).mock.calls[1].arguments[4], resumeState === 'deleted' ? undefined : expectedResume / 400);
+      assert.equal(read.mock.callCount(), 2);
+
+      browser.dispatchEvent(new Event('blur'));
+      await returnFromPlayer();
+      assert.equal(save.mock.callCount(), 1);
+      assert.equal(save.mock.calls[0].arguments[5].position_seconds, 300);
+      assert.equal(save.mock.calls[0].arguments[6], '"after-restart"');
     });
   }
 
