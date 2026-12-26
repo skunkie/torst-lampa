@@ -24,17 +24,20 @@ src/
 │   ├── engine-utils.ts      # Guarded modal close, viewed marking, and watch history recording
 │   ├── episode-preview.ts   # TMDB season episode lookup for file list stills, names, and air dates
 │   ├── external-progress.ts # External-player return fallback through per-file Torst viewings
+│   ├── file-checkpoint-queue.ts # Per-file revisions, retries, queued completions, and promotion
 │   ├── file-parser.ts       # Torrent file sorting, video detection, and season/episode/timeline resolution
 │   ├── library-details.ts   # Torst library members (kind, year, IMDb ID, description, genres) from a Lampa catalog card
 │   ├── library-search.ts    # Saved-torrent search through the instance's search filter, for global search and the filtered library view
 │   ├── media-context.ts     # Movie card context and poster URL resolution
 │   ├── playback-focus.ts    # Restores the originating view after internal or external playback
-│   ├── playback-progress.ts # Profile-scoped timeline hydration and server progress writes
+│   ├── playback-progress.ts # Coordinates player reports, profile timelines, and playback handoffs
 │   ├── playback-recovery.ts # Session-scoped metainfo recovery and stream reconnection after restarts
 │   ├── playback-session.ts  # File list modal, single/multi-file playback, and player item construction
 │   ├── player-playlist.ts   # Restores the handed-over playlist when Lampa empties it on episode switches
+│   ├── resume-resolver.ts   # Reads snapshots and title progress and selects the newest resume point
 │   ├── saved-torrents.ts    # SavedTorrents: batched lookup cache of torrents stored in the library
 │   ├── title-progress.ts    # Catalog identities shared by TMDB, CUB, and IMDb progress
+│   ├── title-save-queue.ts  # Orders title writes across releases and supersedes queued title reports
 │   └── torst-engine.ts      # Playback routing, parser integration, file resolution, and Lampa.Player hand-off
 ├── instances/
 │   └── instance-manager.ts  # Multi-instance CRUD, latency benchmarking, auto selection, and failover
@@ -166,13 +169,16 @@ src/
     - Select a Torst profile independently for each instance. Profile renames use the current ETag. Offer only `person` profiles for selection; the device profile cannot be selected, renamed, deleted, or written by clients. Avatars require authenticated requests; never put an API access token in an image URL.
     - Keep existing Lampa timeline records intact. A selected Torst profile uses a separate timeline key scoped by instance, URL, profile, and opaque file ID. Never implicitly import local records into a server profile.
     - Read seconds-based resume state from the selected profile's file and title progress. Resume from the newer matching record. Actual player reports take priority. For identified TMDB or IMDb movies and episodes, save exact title progress before exact file progress. Title progress survives torrent deletion and can be saved without a torrent or file link. Suppress writes while applying server data, preserve server timestamps, and serialize and coalesce writes.
+    - Read the file’s progress and revision from `/snapshot` before playback, even when the position is empty. On Android, also request snapshots for other playlist files before handoff. Skip file writes without a snapshot. Send `expected_revision`, a fresh `checkpoint_id`, and `progress` for each new file checkpoint. Chain the next save to the confirmed revision.
+    - Keep one unconfirmed checkpoint per instance, URL, profile, torrent hash, and file ID in memory. Retry a lost reply once with the same ID, revision, and sample. Preserve the checkpoint and latest queued report across handoffs, including when a retry is canceled or a temporary torrent is missing. A `stale-progress-save` supersedes the checkpoint and its successor. Suspend saving on a live conflict and notify the viewer.
+    - Order title updates by when the player reports them. Only supersede older reports for the same instance, URL, profile, and title. Preserve each file’s queued completion when another release updates the shared title.
     - Try to create a per-file viewing before handing off to a player. Include `viewing_id` in the content URL when a viewing is ready. On playlist switches, give the optional viewing request two seconds, then continue without a viewing if it stalls. Check the deadline and switch ownership before sending the POST, including after authentication and before a retry. If a dispatched POST succeeds after the switch has moved on, delete the unused viewing on the original authenticated instance.
     - If an external player reports no position, read the estimate after return when a viewing is available. Save it to the native timeline in local mode or to the selected profile in profile mode. Never overwrite an exact report with an estimate or derive positions on the client from bytes, elapsed time, or catalog runtime. For a matching title key, read the estimate resource's combined title and file ETag before reading separate resume state. On a playlist switch, wait for the outgoing final exact save if it shares that title. The optional progress refresh has its own two-second deadline covering that wait, the ETag request, and all resume reads. Send the ETag in `If-Match` when posting to `/api/v1/profiles/{profile_id}/title-progress/{title_key}/estimates/{info_hash}/{file_id}`. The POST updates only title progress and can save without a file link after torrent removal. Reload current progress on `412`. For files without a title key, conditionally save file progress while the torrent exists. Apply a profile estimate to the local timeline only after Torst accepts it.
     - Keep active playback recovery metainfo in memory only, with its original retention and storage choice. After an interruption, wait for `/readyz`, reuse a restored torrent or recreate a missing one, read the same opaque file ID, preload it, and replace the expired viewing URL. Internal playback uses Lampa's error hook and actual reported position; external players require an explicit resume action after returning. Never infer lost progress, recreate a different file by path, persist private metainfo in local storage, or recover a superseded session. Cover this in `tests/playback-recovery.test.ts` and `tests/playback-recovery-api.test.ts`.
     - Up Next uses the server's entry order and opaque file IDs. Dismiss entries without deleting torrents or their progress. Expose the view from the Torst library.
     - Lampa's external player path does not call its internal player's exit callback. Track Torst's own external launch and browser visibility/focus return, restore the originating view once, and discard stale returns after navigation or unrelated playback.
     - The native Lampa top bar exposes profile selection through `Head.addIcon`. With multiple instances, select the instance before opening its profile picker. Keep the native head controller's focus restoration and its separate Lampa account profile button intact. Cover this entry point in `tests/profile-header.test.ts`.
-    - Cover these behaviors in `tests/title-progress.test.ts`, `tests/external-progress.test.ts`, `tests/playback-focus.test.ts`, `tests/playback-progress.test.ts`, `tests/torst-profiles-api.test.ts`, `tests/profile-ui.test.ts`, and `tests/up-next.test.ts`.
+    - Cover these behaviors in `tests/title-progress.test.ts`, `tests/external-progress.test.ts`, `tests/playback-focus.test.ts`, `tests/playback-progress.test.ts`, `tests/progress-queues.test.ts`, `tests/torst-profiles-api.test.ts`, `tests/profile-ui.test.ts`, and `tests/up-next.test.ts`.
 
 ## Known Lampa Native API Quirks
 
