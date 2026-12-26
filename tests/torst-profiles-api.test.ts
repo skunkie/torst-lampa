@@ -14,6 +14,8 @@ const instance: TorstInstance = { authType: 'none', id: 'one', name: 'One', url:
 const hash = 'a'.repeat(40);
 const torrent = createTorstTorrent({ files: [], hash, id: 'trr_one', name: 'Sintel', retention: 'persisted' });
 const progress = { completion_ratio: 0.25, duration_seconds: 400, file_id: 'fil_one', position_seconds: 100, updated_at: '2026-10-25T10:00:00Z', viewed: false, viewed_at: null };
+const checkpoint = { checkpointId: 'a'.repeat(32), expectedRevision: 'b'.repeat(32), temporary: false, torrentId: 'trr_one' };
+const committed = { ...progress, revision: 'c'.repeat(32) };
 const json = (value: unknown, status = 200, headers = {}) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json', ...headers }, status });
 
 describe('Torst profiles and progress API', () => {
@@ -162,7 +164,7 @@ describe('Torst profiles and progress API', () => {
       return new Promise(resolve => { finishRead = resolve; beginRead(); });
     };
     const pending = TorstApi.readTitleEstimateEtag(bearer, 'prf_one', 'tmdb-movie-123', hash, 'fil_one');
-    const rejected = assert.rejects(pending, /request timed out/);
+    const rejected = assert.rejects(pending, /Progress refresh request timed out/);
     await reading;
     t.mock.timers.tick(1500);
     finishRead(new Response(null, { status: 401 }));
@@ -184,7 +186,7 @@ describe('Torst profiles and progress API', () => {
   }
 
   for (const destination of ['file', 'title']) {
-    it(`returns a rejected ${destination} estimate without replaying it with a refreshed token`, async () => {
+    it(`handles a rejected ${destination} save according to its retry rules`, async () => {
       const bearer: TorstInstance = {
         accessToken: 'previous', accessTokenExpiresAtMs: Date.now() + 60000, authType: 'bearer',
         id: 'bearer', name: 'Bearer', password: 'test', profileId: 'prf_one', url: instance.url,
@@ -206,12 +208,18 @@ describe('Torst profiles and progress API', () => {
           : '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one');
         const authorization = new Headers(options.headers).get('Authorization');
         writes.push(authorization);
-        return authorization === 'Bearer previous' ? new Response(null, { status: 401 }) : json(progress);
+        return authorization === 'Bearer previous' ? new Response(null, { status: 401 }) : json(committed);
       };
 
       const write = destination === 'title'
         ? TorstApi.saveTitleEstimate(bearer, 'prf_one', titleKey, hash, 'fil_one', update, '"before"', () => true)
-        : TorstApi.saveFileProgress(bearer, 'prf_one', hash, 'fil_one', update, { etag: '"before"', torrentId: 'trr_one' });
+        : TorstApi.saveFileProgress(bearer, 'prf_one', hash, 'fil_one', update, checkpoint);
+      if (destination === 'file') {
+        assert.deepEqual(await write, committed);
+        assert.deepEqual(writes, ['Bearer previous', 'Bearer renewed']);
+        assert.equal(refreshes, 1);
+        return;
+      }
       await assert.rejects(write, (error: unknown) => error instanceof TorstApiError && error.status === 401);
       assert.deepEqual(writes, ['Bearer previous']);
       assert.equal(refreshes, 0);
@@ -241,14 +249,18 @@ describe('Torst profiles and progress API', () => {
       if (options?.method === 'PUT') {
         assert.equal(url.pathname, '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one');
         assert.equal((options.headers as Record<string, string>)['If-Match'], undefined);
-        assert.deepEqual(JSON.parse(String(options.body)), { duration_seconds: 400, position_seconds: 100, viewed: false });
-        return json(progress);
+        assert.deepEqual(JSON.parse(String(options.body)), {
+          checkpoint_id: checkpoint.checkpointId,
+          expected_revision: checkpoint.expectedRevision,
+          progress: { duration_seconds: 400, position_seconds: 100, viewed: false },
+        });
+        return json(committed);
       }
       assert.equal(url.pathname, '/api/v1/profiles/prf_one/torrents/trr_one/progress');
       return json({ items: [progress], links: {} });
     };
     assert.deepEqual(await TorstApi.getTorrentProgress(instance, 'prf_one', hash), [progress]);
-    assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 100, viewed: false }), progress);
+    assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 100, viewed: false }, checkpoint), committed);
   });
 
   for (const hasProgress of [true, false]) {
@@ -257,23 +269,24 @@ describe('Torst profiles and progress API', () => {
       globalThis.fetch = async (input, options) => {
         const url = new URL(String(input));
         if (url.pathname === '/api/v1/torrents') return json({ items: [torrent], links: {} });
-        if (url.pathname.endsWith('/progress')) return json({ items: [], links: {} });
-        assert.equal(url.pathname, '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one');
-        if (options?.method !== 'PUT') return hasProgress
-          ? json(progress, 200, { ETag: '"progress-v1"' })
-          : json({ detail: 'No progress' }, 404);
+        const path = '/api/v1/profiles/prf_one/torrents/trr_one/progress/fil_one';
+        if (options?.method !== 'PUT') {
+          assert.equal(url.pathname, path + '/snapshot');
+          return json({ progress: hasProgress ? progress : null, revision: checkpoint.expectedRevision, temporary: false });
+        }
+        assert.equal(url.pathname, path);
         writes++;
         const headers = new Headers(options.headers);
-        assert.equal(headers.get('If-Match'), hasProgress ? '"progress-v1"' : null);
-        assert.equal(headers.get('If-None-Match'), hasProgress ? null : '*');
-        return json({ detail: 'Progress changed' }, 412);
+        assert.equal(headers.get('If-Match'), null);
+        assert.equal(headers.get('If-None-Match'), null);
+        return json({ type: 'tag:skunkie.github.io,2026:torrplay/problems/stale-progress-save' }, 409);
       };
       const snapshot = await TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one');
       assert.equal(snapshot?.progress?.position_seconds, hasProgress ? 100 : undefined);
       assert.ok(snapshot);
       await assert.rejects(
-        TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }, snapshot),
-        (error: unknown) => error instanceof TorstApiError && error.status === 412
+        TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }, { ...checkpoint, expectedRevision: snapshot.revision }),
+        (error: unknown) => error instanceof TorstApiError && error.status === 409 && Boolean(error.problemType?.endsWith('/stale-progress-save'))
       );
       assert.equal(writes, 1);
     });
@@ -288,8 +301,8 @@ describe('Torst profiles and progress API', () => {
         lookups++;
         return json({ items: [torrent], links: {} });
       }
-      if (url.pathname.endsWith('/fil_one')) {
-        if (options?.method !== 'PUT') return json(progress, 200, { ETag: '"progress-v1"' });
+      if (url.pathname.endsWith('/snapshot')) return json({ progress, revision: checkpoint.expectedRevision, temporary: false });
+      if (url.pathname.endsWith('/fil_one') && options?.method === 'PUT') {
         return new Response(null, { status: 404 });
       }
       assert.fail(`Unexpected request to ${url.pathname}`);
@@ -297,10 +310,45 @@ describe('Torst profiles and progress API', () => {
     const snapshot = await TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one');
     assert.ok(snapshot);
     await assert.rejects(
-      TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update, snapshot),
+      TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update, { ...checkpoint, torrentId: snapshot.torrentId }),
       (error: unknown) => error instanceof TorstApiError && error.status === 404
     );
     assert.equal(lookups, 1);
+  });
+
+  it('requires a confirmed profile or persisted registration removal to retire a checkpoint', async () => {
+    const paths: string[] = [];
+    globalThis.fetch = async input => {
+      const path = new URL(String(input)).pathname;
+      paths.push(path);
+      return path.endsWith('prf_one') ? json({ id: 'prf_one' }) : json({ type: 'tag:skunkie.github.io,2026:torrplay/problems/not-found' }, 404);
+    };
+    assert.equal(await TorstApi.checkpointRemoval(instance, 'prf_one', { ...checkpoint, temporary: true }), undefined);
+    assert.equal(await TorstApi.checkpointRemoval(instance, 'prf_one', checkpoint), 'torrent');
+    assert.deepEqual(paths, ['/api/v1/profiles/prf_one', '/api/v1/profiles/prf_one', '/api/v1/torrents/trr_one']);
+    globalThis.fetch = async () => json({}, 404);
+    assert.equal(await TorstApi.checkpointRemoval(instance, 'prf_one', checkpoint), undefined);
+    globalThis.fetch = async () => json({ type: 'tag:skunkie.github.io,2026:torrplay/problems/not-found' }, 404);
+    assert.equal(await TorstApi.checkpointRemoval(instance, 'prf_one', checkpoint), 'profile');
+  });
+
+  it('saves an unlinked title without looking up another registration after deletion', async () => {
+    const update = { duration_seconds: 400, position_seconds: 396, viewed: true };
+    globalThis.fetch = async (input, options) => {
+      assert.equal(new URL(String(input)).pathname, '/api/v1/profiles/prf_one/title-progress/tmdb-movie-123');
+      assert.equal(options?.method, 'PUT');
+      assert.deepEqual(JSON.parse(String(options.body)), update);
+      return json({ ...progress, file_id: null, title_key: 'tmdb-movie-123', torrent_id: null });
+    };
+    const title = await TorstApi.saveTitleProgress(instance, 'prf_one', 'tmdb-movie-123', undefined, 'fil_one', update);
+    assert.equal(title.torrent_id, null);
+  });
+
+  it('rejects a snapshot or successful save without a revision', async () => {
+    globalThis.fetch = async input => new URL(String(input)).pathname === '/api/v1/torrents'
+      ? json({ items: [torrent], links: {} }) : json(progress);
+    await assert.rejects(TorstApi.readFileProgress(instance, 'prf_one', hash, 'fil_one'), /Invalid progress snapshot/);
+    await assert.rejects(TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', progress, checkpoint), /Invalid checkpoint response/);
   });
 
   it('does not treat progress on a removed torrent as safe to create', async () => {
@@ -449,7 +497,7 @@ describe('Torst profiles and progress API', () => {
       }
       const id = url.pathname.split('/')[6];
       requests.push(`file:${id}`);
-      return id === liveId ? json(progress) : json({ detail: 'Torrent not found' }, 404);
+      return id === liveId ? json(committed) : json({ detail: 'Torrent not found' }, 404);
     };
     await TorstApi.getTorrentProgress(instance, 'prf_one', hash);
     liveId = 'trr_two';
@@ -457,7 +505,7 @@ describe('Torst profiles and progress API', () => {
     liveId = 'trr_three';
     assert.deepEqual(await TorstApi.saveTitleProgress(instance, 'prf_one', title.title_key, hash, 'fil_one', update), title);
     liveId = 'trr_four';
-    assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update), progress);
+    assert.deepEqual(await TorstApi.saveFileProgress(instance, 'prf_one', hash, 'fil_one', update, { ...checkpoint, temporary: true }), committed);
     assert.deepEqual(requests, ['read:trr_one', 'read:trr_one', 'read:trr_two', 'title:trr_two', 'title:trr_three', 'file:trr_three', 'file:trr_four']);
   });
 
@@ -487,7 +535,7 @@ describe('Torst profiles and progress API', () => {
       });
     };
     const pending = TorstApi.withProgressRefreshDeadline(signal => TorstApi.getTitleProgress(instance, 'prf_one', 'tmdb-movie-123', signal));
-    const rejected = assert.rejects(pending, /request timed out/);
+    const rejected = assert.rejects(pending, /Progress refresh request timed out/);
     const transportSignal = await fetching;
     t.mock.timers.tick(2000);
     await rejected;

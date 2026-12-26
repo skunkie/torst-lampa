@@ -10,8 +10,9 @@ import { PlaybackFocus } from '../src/engine/playback-focus';
 import { PlaybackProgress } from '../src/engine/playback-progress';
 import { playTorrentFile } from '../src/engine/playback-session';
 import { InstanceManager } from '../src/instances/instance-manager';
-import { FileProgress, ProgressUpdate, TorstInstance } from '../src/types/torst';
+import { FileProgress, TorstInstance } from '../src/types/torst';
 import { PreloadModal } from '../src/ui/preload-modal';
+import { createFileProgressSave } from './support/torst';
 
 describe('profile playback hand-off', () => {
   const originalLampa = (globalThis as any).Lampa;
@@ -64,8 +65,12 @@ describe('profile playback hand-off', () => {
       Utils: { hash: (value: string) => value },
     };
     mock.method(InstanceManager, 'getInstances', () => [instance]);
+    mock.method(TorstApi, 'readFileProgress', async (...args: Parameters<typeof TorstApi.readFileProgress>) => ({
+      progress: (await TorstApi.getTorrentProgress(args[0], args[1], args[2])).find(file => file.file_id === args[3]) ?? null,
+      revision: 'a'.repeat(32), temporary: false, torrentId: 'trr_one',
+    }));
     mock.method(TorstApi, 'getTorrentProgress', async () => [saved]);
-    mock.method(TorstApi, 'saveFileProgress', async (_instance: TorstInstance, _profile: string, _hash: string, _file: string, value: ProgressUpdate) => ({ ...saved, ...value }));
+    mock.method(TorstApi, 'saveFileProgress', createFileProgressSave(saved));
     mock.method(TorstApi, 'getStreamUrl', async () => 'http://torst.test/content');
     mock.method(PreloadModal, 'waitUntilReady', async () => true);
   });
@@ -89,7 +94,15 @@ describe('profile playback hand-off', () => {
     assert.equal((TorstApi.saveFileProgress as any).mock.callCount(), 0);
     played.timeline.handler(50, 200, 400);
     await PlaybackProgress.flush();
-    assert.deepEqual((TorstApi.saveFileProgress as any).mock.calls[0].arguments.slice(1), ['prf_one', 'torrent', 'fil_one', { duration_seconds: 400, position_seconds: 200, viewed: false }]);
+    assert.deepEqual((TorstApi.saveFileProgress as any).mock.calls[0].arguments.slice(1, 5), ['prf_one', 'torrent', 'fil_one', { duration_seconds: 400, position_seconds: 200, viewed: false }]);
+  });
+
+  it('resumes the selected file when its progress appears second in the listing', async () => {
+    const second = { ...saved, completion_ratio: 0.6, file_id: 'fil_two', position_seconds: 240 };
+    mock.method(TorstApi, 'getTorrentProgress', async () => [saved, second]);
+    assert.equal(await playTorrentFile(instance, 'torrent', 1, playlist[1], playlist), true);
+    assert.equal(played.timeline.time, 240);
+    assert.equal(handedPlaylist[0].timeline.time, 100);
   });
 
   it('does not launch after a profile switch while server progress loads', async () => {

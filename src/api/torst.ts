@@ -26,7 +26,7 @@ import { normalizeLibraryLine } from '../utils/library-text';
 import { AuthenticationError, AuthManager } from './auth';
 import { isNetworkError, NetworkError, requestHttp } from './http-client';
 
-const TITLE_ESTIMATE_READ_TIMEOUT_MS = 2000;
+const PROGRESS_REFRESH_TIMEOUT_MS = 2000;
 
 export class TorstApiError extends Error {
   public invalidPointers: string[];
@@ -52,8 +52,18 @@ export class TorstRequestCanceledError extends Error {
 }
 
 export interface FileProgressSnapshot {
-  etag: string | null,
-  progress?: FileProgress,
+  progress: FileProgress | null,
+  revision: string,
+  temporary: boolean,
+  torrentId: string
+}
+
+export interface FileCheckpoint {
+  canWrite?: () => boolean,
+  checkpointId: string,
+  expectedRevision: string,
+  signal?: AbortSignal,
+  temporary: boolean,
   torrentId: string
 }
 
@@ -169,6 +179,12 @@ const CONTENT_TOO_LARGE_PROBLEM_TYPE = 'tag:skunkie.github.io,2026:torrplay/prob
 const VALIDATION_FAILED_PROBLEM_TYPE = 'tag:skunkie.github.io,2026:torrplay/problems/validation-failed';
 
 export class TorstApi {
+  private static promotionListeners = new Set<(instance: TorstInstance, hash: string, torrentId: string) => void>();
+
+  public static onTorrentPromoted(listener: (instance: TorstInstance, hash: string, torrentId: string) => void): void {
+    this.promotionListeners.add(listener);
+  }
+
   private static pages = new Map<string, { data: ResourcePage<unknown>, etag?: string }>();
   private static torrents = new Map<string, Torrent>();
   private static preloads = new Map<string, OwnedPreload>();
@@ -436,6 +452,10 @@ export class TorstApi {
       resource = (await this.request<TorstTorrent>(instance, resourcePath)).data;
       if (options.retention !== 'temporary' && resource.retention === 'temporary') {
         savedByAnotherClient = !await this.promoteTemporary(instance, resource.id, options);
+        if (!savedByAnotherClient) {
+          const hash = resource.info_hashes.find(info => info.algorithm === 'sha1')?.value || resource.id;
+          for (const listener of this.promotionListeners) listener(instance, hash, resource.id);
+        }
         resource = (await this.request<TorstTorrent>(instance, `/api/v1/torrents/${encodeURIComponent(resource.id)}`)).data;
       } else if (options.retention === 'temporary' && resource.retention === 'temporary') {
         void this.fillMissingLibrary(instance, resource.id, this.libraryMembers(options, true)).catch(() => {});
@@ -731,23 +751,15 @@ export class TorstApi {
       this.collectPages<FileProgress>(instance, `${this.torrentProgressPath(profileId, id)}?page_size=200`, false, signal), signal);
   }
 
-  public static async readFileProgress(instance: TorstInstance, profileId: string, hash: string, fileId: string): Promise<FileProgressSnapshot | undefined> {
+  public static async readFileProgress(instance: TorstInstance, profileId: string, hash: string, fileId: string, signal?: AbortSignal): Promise<FileProgressSnapshot | undefined> {
     try {
-      return await this.withProgressTorrent(instance, hash, async id => {
-        const collection = this.torrentProgressPath(profileId, id);
-        const path = `${collection}/${encodeURIComponent(fileId)}`;
-        try {
-          const { data, etag } = await this.request<Blob>(instance, path, { responseType: 'blob', shouldUseNativeBinaryResponse: true });
-          if (!etag || !/^"[^"]+"$/.test(etag)) throw new TorstApiError('Torst did not expose a strong progress ETag', 0);
-          return { etag, progress: JSON.parse(await data.text()) as FileProgress, torrentId: id };
-        } catch (error) {
-          if (!(error instanceof TorstApiError) || error.status !== 404) throw error;
-          // The progress and torrent can both be missing. Check the collection
-          // so create-only writes are reserved for a torrent that still exists.
-          await this.request(instance, `${collection}?page_size=1`);
-          return { etag: null, torrentId: id };
-        }
-      });
+      return await this.withProgressTorrent(instance, hash, async torrentId => {
+        const path = `${this.torrentProgressPath(profileId, torrentId)}/${encodeURIComponent(fileId)}/snapshot`;
+        const { data } = await this.request<Omit<FileProgressSnapshot, 'torrentId'>>(instance, path, { signal });
+        if (!data || !/^[0-9a-f]{32}$/.test(data.revision) || typeof data.temporary !== 'boolean'
+          || (data.progress !== null && data.progress?.file_id !== fileId)) throw new TorstApiError('Invalid progress snapshot', 0);
+        return { ...data, torrentId };
+      }, signal);
     } catch (error) {
       if (!(error instanceof TorstApiError) || error.status !== 404) throw error;
       return undefined;
@@ -793,23 +805,48 @@ export class TorstApi {
     }
   }
 
+  public static async checkpointRemoval(instance: TorstInstance, profileId: string, checkpoint: FileCheckpoint): Promise<'profile' | 'torrent' | undefined> {
+    const options = { canSend: checkpoint.canWrite, signal: checkpoint.signal };
+    const isMissing = (error: unknown) => error instanceof TorstApiError && error.status === 404
+      && error.problemType === 'tag:skunkie.github.io,2026:torrplay/problems/not-found';
+    try {
+      await this.request(instance, `/api/v1/profiles/${encodeURIComponent(profileId)}`, options);
+    } catch (error) {
+      return isMissing(error) ? 'profile' : undefined;
+    }
+    if (!checkpoint.temporary) {
+      try {
+        await this.request(instance, `/api/v1/torrents/${encodeURIComponent(checkpoint.torrentId)}`, options);
+      } catch (error) {
+        if (isMissing(error)) return 'torrent';
+      }
+    }
+    return undefined;
+  }
+
   public static async saveFileProgress(
     instance: TorstInstance, profileId: string, hash: string, fileId: string, progress: ProgressUpdate,
-    condition?: Pick<FileProgressSnapshot, 'etag' | 'torrentId'> & { canWrite?: () => boolean }
-  ): Promise<FileProgress> {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (condition?.etag === null) headers['If-None-Match'] = '*';
-    else if (condition) headers['If-Match'] = condition.etag;
-    const save = async (id: string): Promise<FileProgress> =>
-      (await this.request<FileProgress>(instance, `${this.torrentProgressPath(profileId, id)}/${encodeURIComponent(fileId)}`, {
-        body: JSON.stringify(progress),
-        canSend: condition?.canWrite,
-        headers,
+    checkpoint: FileCheckpoint
+  ): Promise<FileProgress & { revision: string }> {
+    const body = JSON.stringify({
+      checkpoint_id: checkpoint.checkpointId,
+      expected_revision: checkpoint.expectedRevision,
+      progress,
+    });
+    const save = async (id: string) => {
+      const path = `${this.torrentProgressPath(profileId, id)}/${encodeURIComponent(fileId)}`;
+      const { data } = await this.request<FileProgress & { revision: string }>(instance, path, {
+        body,
+        canSend: checkpoint.canWrite,
+        headers: { 'Content-Type': 'application/json' },
         method: 'PUT',
-      }, !condition)).data;
-    // An estimate's condition belongs to the ID that was read. A failed
-    // authentication sends the estimate back through the freshness checks.
-    return condition ? save(condition.torrentId) : this.withProgressTorrent(instance, hash, save);
+        signal: checkpoint.signal,
+      });
+      if (data?.file_id !== fileId || !/^[0-9a-f]{32}$/.test(data.revision)) throw new TorstApiError('Invalid checkpoint response', 0);
+      return data;
+    };
+    // Only retained temporary progress can follow the same hash to a new registration.
+    return checkpoint.temporary ? this.withProgressTorrent(instance, hash, save, checkpoint.signal) : save(checkpoint.torrentId);
   }
 
   public static async getTitleProgress(instance: TorstInstance, profileId: string, keyOrPrefix: string, signal?: AbortSignal): Promise<TitleProgress[]> {
@@ -858,14 +895,14 @@ export class TorstApi {
     return signal ? read(signal) : this.withProgressRefreshDeadline(read);
   }
 
-  public static async withProgressRefreshDeadline<T>(refresh: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  public static async withProgressRefreshDeadline<T>(refresh: (signal: AbortSignal) => Promise<T>, timeoutMs = PROGRESS_REFRESH_TIMEOUT_MS): Promise<T> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_resolve, reject) => {
       timer = setTimeout(() => {
-        reject(new NetworkError('Title estimate refresh request timed out'));
+        reject(new NetworkError('Progress refresh request timed out'));
         controller.abort();
-      }, TITLE_ESTIMATE_READ_TIMEOUT_MS);
+      }, timeoutMs);
     });
     try {
       return await Promise.race([refresh(controller.signal), deadline]);
@@ -885,7 +922,7 @@ export class TorstApi {
   }
 
   public static async saveTitleProgress(
-    instance: TorstInstance, profileId: string, titleKey: string, hash: string, fileId: string, progress: ProgressUpdate
+    instance: TorstInstance, profileId: string, titleKey: string, hash: string | undefined, fileId: string, progress: ProgressUpdate, canWrite?: () => boolean
   ): Promise<TitleProgress> {
     const original = { ...instance };
     const path = `/api/v1/profiles/${encodeURIComponent(profileId)}/title-progress/${encodeURIComponent(titleKey)}`;
@@ -896,6 +933,7 @@ export class TorstApi {
           ...progress,
           ...(torrentId ? { file_id: fileId, torrent_id: torrentId } : {}),
         }),
+        canSend: canWrite,
         headers: { 'Content-Type': 'application/json' },
         method: 'PUT',
       })).data;
@@ -920,6 +958,7 @@ export class TorstApi {
         throw error;
       }
     };
+    if (!hash) return save();
     const torrent = await this.findProgressTorrent(instance, hash);
     if (!torrent?.id) return save();
     const linked = await saveLinked(torrent.id);

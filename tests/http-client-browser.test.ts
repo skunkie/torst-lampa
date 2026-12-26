@@ -81,7 +81,7 @@ it('reuses a torrent on repeat playback when Android omits conflict details', as
         void (async () => {
           let body = '';
           for await (const chunk of request) body += String(chunk);
-          sendJson({ ...JSON.parse(body), file_id: 'fil_one', updated_at: '2026-11-01T10:00:00Z' });
+          sendJson({ ...JSON.parse(body).progress, file_id: 'fil_one', revision: 'c'.repeat(32), updated_at: '2026-11-01T10:00:00Z' });
         })().catch(() => response.writeHead(500).end());
       } else response.writeHead(404).end();
     }
@@ -121,7 +121,7 @@ it('reuses a torrent on repeat playback when Android omits conflict details', as
           const instance = { authType: 'none', id: 'one', name: 'One', profileId: 'prf_one', url: apiOrigin };
           await TorstApi.addTorrent(instance, { hash: 'a'.repeat(40), retention: 'temporary' });
           await TorstApi.startPreload(instance, 'trr_one', { file_index: 0 });
-          const progress = await TorstApi.saveFileProgress(instance, 'prf_one', 'trr_one', 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false });
+          const progress = await TorstApi.saveFileProgress(instance, 'prf_one', 'trr_one', 'fil_one', { duration_seconds: 400, position_seconds: 140, viewed: false }, { checkpointId: 'a'.repeat(32), expectedRevision: 'b'.repeat(32), temporary: false, torrentId: 'trr_one' });
           await TorstApi.addTorrent(instance, { hash: 'a'.repeat(40), retention: 'temporary' });
           const nextPreload = await TorstApi.startPreload(instance, 'trr_one', { file_index: 0 });
           return { isBrowserBlocked, positionSeconds: progress.position_seconds, preloadStatus: nextPreload.status };

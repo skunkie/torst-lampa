@@ -15,7 +15,6 @@ import { PlaybackFocus } from './playback-focus';
 import { PlaybackProgress } from './playback-progress';
 import { PlaybackRecovery } from './playback-recovery';
 import { createPlaylistLoader, initPlayerPlaylist, rememberPlayerPlaylist } from './player-playlist';
-import { resolveTitleProgressKey } from './title-progress';
 
 let playbackGeneration = 0;
 const PLAYLIST_VIEWING_TIMEOUT_MS = 2000;
@@ -361,7 +360,7 @@ export async function playTorrentFile(
       url: stream.url,
     };
     const load = createPlaylistLoader(mappedItem, canLaunch => resolvePlaylistStream(mappedItem, targetIndex, canLaunch));
-    if (profileId && candidateItem.torstFileId && resolveTitleProgressKey(historyCard, candidateInfo)) switchLoaders.set(mappedItem, load);
+    if (profileId && candidateItem.torstFileId) switchLoaders.set(mappedItem, load);
     if (isCurrentFile) ExternalProgress.bind(mappedItem, stream.viewing);
     else mappedItem.url = load;
     return mappedItem;
@@ -387,7 +386,7 @@ export async function playTorrentFile(
       url: stream.url,
     };
     ExternalProgress.bind(playerItem, stream.viewing);
-    if (profileId && playerItem.torstFileId && resolveTitleProgressKey(historyCard, fileInfo)) {
+    if (profileId && playerItem.torstFileId) {
       switchLoaders.set(playerItem, createPlaylistLoader(playerItem, canLaunch => resolvePlaylistStream(playerItem, fileIndex, canLaunch)));
     }
     mappedPlaylist.push(playerItem);
@@ -407,7 +406,7 @@ export async function playTorrentFile(
 
   const refreshProgress = async (item: LampaPlayerItem, canLaunch: () => boolean) => {
     const isTracked = () => canLaunch() && isCurrent() && ExternalProgress.isTracked(item);
-    await PlaybackProgress.prepareTitleEstimate(item.timeline, isTracked).catch(() => false);
+    await PlaybackProgress.refreshResume(item.timeline, isTracked).catch(() => false);
     return isTracked();
   };
   if (typeof Lampa !== 'undefined' && Lampa.Player && typeof Lampa.Player.playlist === 'function') {

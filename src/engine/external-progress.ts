@@ -16,6 +16,7 @@ interface ExternalSession {
   externalItems: Set<LampaPlayerItem>,
   hasLeftPage: boolean,
   instance: TorstInstance,
+  internalItem?: LampaPlayerItem,
   item?: LampaPlayerItem,
   launchRevision: number,
   measurementRevision?: number,
@@ -28,7 +29,9 @@ interface ExternalSession {
 
 interface PlaybackTimeline {
   handler?: (percent: number, time: number, duration: number) => void,
-  hash: number | string
+  hash: number | string,
+  stop_recording?: boolean,
+  waiting_for_user?: boolean
 }
 
 interface ReportedPosition {
@@ -196,6 +199,7 @@ export class ExternalProgress {
       if (this.returnTimer !== null) clearTimeout(this.returnTimer);
       this.returnTimer = null;
       this.reportingSession = session;
+      session.internalItem = undefined;
       session.item = item;
       const timeline = item.timeline as PlaybackTimeline | undefined;
       session.saveEstimate = session.instance.profileId && timeline ? PlaybackProgress.captureExternalSave(timeline.hash) : undefined;
@@ -215,6 +219,7 @@ export class ExternalProgress {
       }
       this.stopTimers();
       session.launchRevision++;
+      session.internalItem = undefined;
       session.item = undefined;
       session.saveEstimate = undefined;
       session.hasLeftPage = false;
@@ -225,6 +230,35 @@ export class ExternalProgress {
       listener.remove?.('external', handleExternalLaunch);
       listener.remove?.('create', handlePlayerCreate);
     });
+    const videoListener = Lampa.PlayerVideo?.listener;
+    if (videoListener) {
+      // Lampa normally reports every two minutes and on teardown. Capture completion
+      // before an automatic episode switch or a player reset can lose the last sample.
+      const handleStart = (item: LampaPlayerItem) => {
+        const session = this.session;
+        if (session?.instance.profileId && session.playlist.includes(item)) session.internalItem = item;
+      };
+      const handleDestroy = () => { if (this.session) this.session.internalItem = undefined; };
+      const handleTimeUpdate = ({ current, duration }: { current: number, duration: number }) => {
+        const session = this.session;
+        const timeline = session?.internalItem?.timeline as PlaybackTimeline | undefined;
+        if (!session || !timeline || timeline.stop_recording || timeline.waiting_for_user
+          || !Number.isFinite(duration) || duration <= 0 || duration > 1000000 || !Number.isFinite(current) || current / duration < 0.9) return;
+        // A seek preview also emits timeupdate, even before the player seeks.
+        const position = Lampa.PlayerVideo?.video?.()?.currentTime ?? current;
+        if (!Number.isFinite(position) || position / duration < 0.9 || !this.isCurrent(session)) return;
+        session.internalItem = undefined;
+        PlaybackProgress.savePlayerProgress(timeline.hash, position, duration);
+      };
+      listener.follow('start', handleStart);
+      listener.follow('destroy', handleDestroy);
+      videoListener.follow('timeupdate', handleTimeUpdate);
+      this.cleanupListeners.push(() => {
+        listener.remove?.('start', handleStart);
+        listener.remove?.('destroy', handleDestroy);
+        videoListener.remove?.('timeupdate', handleTimeUpdate);
+      });
+    }
     const timelineListener = Lampa.Timeline?.listener;
     if (timelineListener) {
       // Android can report directly to Timeline.update instead of the item's handler.

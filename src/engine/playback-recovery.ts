@@ -300,7 +300,7 @@ export class PlaybackRecovery {
     const index = torrent.files.findIndex(file => file.fileId === item.torstFileId);
     if (index < 0) throw new TorstApiError(translate('torst_recovery_missing_file', 'The played file is no longer available'), 404);
     const timeline = item.timeline as RecoveryTimeline | undefined;
-    const hasRefreshedResume = session.isExternal && await PlaybackProgress.prepareTitleEstimate(item.timeline, isCurrent, true);
+    const hasRefreshedResume = session.isExternal && await PlaybackProgress.refreshResume(item.timeline, isCurrent, true);
     if (!isCurrent()) return;
     if (hasRefreshedResume && timeline) {
       position = Number(timeline.percent) >= 90 ? undefined : resolvePosition(timeline.time, timeline.duration);

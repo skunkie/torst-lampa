@@ -549,6 +549,10 @@ export const TRANSLATIONS: Record<string, Record<SupportedLocale, string>> = {
     en: 'Could not save progress to Torst',
     ru: 'Не удалось сохранить прогресс в Torst',
   },
+  torst_progress_stale: {
+    en: 'Progress changed elsewhere. Saving stopped for this playback.',
+    ru: 'Прогресс в Torst изменился. Плагин приостановил сохранение до следующего запуска видео.',
+  },
   torst_provider_add: {
     en: 'Add Provider',
     ru: 'Добавить провайдер',

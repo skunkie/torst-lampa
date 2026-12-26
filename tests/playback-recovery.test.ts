@@ -204,7 +204,7 @@ describe('playback restart recovery', () => {
     });
   }
 
-  for (const resumeState of ['unchanged', 'newer', 'deleted']) {
+  for (const resumeState of ['unchanged', 'newer', 'deleted', 'cleared again']) {
     it(`uses the new server’s ETag after external recovery (${resumeState} progress)`, async () => {
       hasRestarted = false;
       const lampa = (globalThis as any).Lampa;
@@ -233,7 +233,12 @@ describe('playback restart recovery', () => {
         updated_at: '2026-10-25T10:00:00Z', viewed: false, viewed_at: null,
       };
       const latest = { ...original, completion_ratio: 0.65, position_seconds: 260, updated_at: '2026-10-25T10:30:00Z' };
+      mock.method(TorstApi, 'readFileProgress', async (...args: Parameters<typeof TorstApi.readFileProgress>) => ({
+        progress: (await TorstApi.getTorrentProgress(args[0], args[1], args[2])).find(file => file.file_id === args[3]) ?? null,
+        revision: (hasRestarted && resumeState === 'cleared again' ? 'c' : 'a').repeat(32), temporary: false, torrentId: 'trr_one',
+      }));
       mock.method(TorstApi, 'getTorrentProgress', async () => {
+        if (resumeState === 'cleared again') return [];
         if (!hasRestarted || resumeState === 'unchanged') return [original];
         return resumeState === 'deleted' ? [] : [latest];
       });
@@ -255,9 +260,10 @@ describe('playback restart recovery', () => {
 
       assert.equal(plays, 2);
       assert.equal(new URL(played.url as string).searchParams.get('viewing_id'), freshViewing.id);
-      const expectedResume = resumeState === 'newer' ? 260 : resumeState === 'deleted' ? 0 : 200;
+      const cleared = resumeState === 'deleted' || resumeState === 'cleared again';
+      const expectedResume = resumeState === 'newer' ? 260 : cleared ? 0 : 200;
       assert.equal((played.timeline as any).time, expectedResume);
-      assert.equal((PreloadModal.waitUntilReady as any).mock.calls[1].arguments[4], resumeState === 'deleted' ? undefined : expectedResume / 400);
+      assert.equal((PreloadModal.waitUntilReady as any).mock.calls[1].arguments[4], cleared ? undefined : expectedResume / 400);
       assert.equal(read.mock.callCount(), 2);
 
       browser.dispatchEvent(new Event('blur'));
