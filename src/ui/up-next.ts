@@ -33,7 +33,10 @@ export class UpNextUi {
 
     let isBusy = false;
     let isClosed = false;
+    let needsRefresh = false;
     let selectedIndex = 0;
+    let focusedEntryId: string | undefined;
+    let focusedControl: 'back' | 'dismiss' | 'play' = 'play';
     const playbackAbort = new AbortController();
     const close = () => {
       if (isClosed) return;
@@ -51,31 +54,43 @@ export class UpNextUi {
     };
     this.closeCurrent = close;
 
-    const loading = this.createDialog(instance, back);
-    loading.find('.torst-up-next__entries').append($('<div class="modal-loading" role="status"></div>').attr('aria-label', Lampa.Lang?.translate('loading') || 'Loading'));
-    Lampa.Modal.open({ html: loading, mask: true, onBack: back, size: 'large', title: translate('torst_up_next_title', 'Up Next') });
-
-    const load = async () => {
+    const load = async (isPassive = false) => {
       isBusy = true;
       try {
         await PlaybackProgress.flush();
         if (!isCurrent() || isClosed) return;
-        const entries = await TorstApi.getUpNext(instance, profileId);
+        let entries: UpNextEntry[];
+        do {
+          needsRefresh = false;
+          entries = await TorstApi.getUpNext(instance, profileId);
+        } while (needsRefresh && isCurrent() && !isClosed);
         if (!isCurrent() || isClosed) return;
         const root = this.createDialog(instance, back);
         const list = root.find('.torst-up-next__entries');
         const playButtons: LampaDomElement[] = [];
+        const backButton = root.find('.torst-up-next__back');
+        backButton.on('hover:focus', () => { focusedControl = 'back'; });
+        let retainedFocus: LampaDomElement | undefined;
         entries.forEach((entry, index) => {
           const row = this.buildEntryRow(entry);
           const playButton = row.find('.torst-up-next__play');
+          const dismissButton = row.find('.torst-up-next__dismiss');
           playButtons.push(playButton);
+          if (isPassive && entry.id === focusedEntryId) retainedFocus = focusedControl === 'dismiss' ? dismissButton : playButton;
+          const rememberFocus = (control: 'dismiss' | 'play') => {
+            focusedEntryId = entry.id;
+            focusedControl = control;
+            selectedIndex = index;
+          };
+          playButton.on('hover:focus', () => rememberFocus('play'));
+          dismissButton.on('hover:focus', () => rememberFocus('dismiss'));
           playButton.on('hover:enter', () => {
             if (isBusy || !isCurrent() || isClosed) return;
             isBusy = true;
             selectedIndex = index;
             void this.play(instance, entry, () => { if (isCurrent() && !isClosed) void load(); }, () => isCurrent() && !isClosed, playbackAbort.signal);
           });
-          row.find('.torst-up-next__dismiss').on('hover:enter', () => {
+          dismissButton.on('hover:enter', () => {
             if (isBusy || !isCurrent() || isClosed) return;
             isBusy = true;
             selectedIndex = index;
@@ -88,16 +103,30 @@ export class UpNextUi {
         });
         if (!entries.length) list.append($('<div class="torst-up-next__message"></div>').text(translate('torst_up_next_empty', 'Nothing to continue yet')));
         isBusy = false;
+        // Modal.update synchronously focuses the first selector. Resolve the old focus first.
+        const focus = isPassive && focusedControl === 'back' ? backButton
+          : retainedFocus ?? playButtons[Math.min(selectedIndex, playButtons.length - 1)];
         Lampa.Modal.update(root);
-        const focus = playButtons[Math.min(selectedIndex, playButtons.length - 1)];
         if (focus) Lampa.Controller.collectionFocus(focus[0], root);
       } catch (error) {
+        isBusy = false;
         if (!isCurrent() || isClosed) return;
         const root = this.createDialog(instance, back);
         root.find('.torst-up-next__entries').append($('<div class="torst-up-next__message" role="alert"></div>').text(this.errorMessage(error)));
         Lampa.Modal.update(root);
       }
     };
+    // External playback can restore focus before its estimate or a late Android report commits.
+    const unsubscribe = PlaybackProgress.onFileSaved((source, profile) => {
+      if (source.id !== instance.id || source.url !== instanceUrl || profile !== profileId || isClosed || !isCurrent()) return;
+      needsRefresh = true;
+      if (!isBusy) void load(true);
+    });
+    playbackAbort.signal.addEventListener('abort', unsubscribe, { once: true });
+    const loading = this.createDialog(instance, back);
+    loading.find('.torst-up-next__entries').append($('<div class="modal-loading" role="status"></div>').attr('aria-label', Lampa.Lang?.translate('loading') || 'Loading'));
+    Lampa.Modal.open({ html: loading, mask: true, onBack: back, size: 'large', title: translate('torst_up_next_title', 'Up Next') });
+
     await load();
   }
 

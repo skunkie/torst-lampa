@@ -420,6 +420,9 @@ export class TorstTorrentsComponent {
         const navigator = getNavigator();
         if (navigator && navigator.canmove && navigator.canmove('up')) {
           navigator.move('up');
+        } else if (this.toolbar && !this.focusedToolbarElement() && !this.toolbar[0]?.contains?.(this.lastFocusedElement)) {
+          // The narrow toolbar button only overlaps the first column in spatial navigation.
+          Lampa.Controller.collectionFocus(this.toolbar.find('.torst-library-up-next')[0], this.controllerRoot());
         } else {
           Lampa.Controller.toggle('head');
         }

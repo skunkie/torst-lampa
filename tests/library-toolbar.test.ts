@@ -132,6 +132,35 @@ describe('Torst library toolbar', () => {
     (globalThis as any).Navigator = originalNavigator;
   });
 
+  it('moves up from any top-row column to Up Next before the header', () => {
+    let controller: any;
+    mock.method(Lampa.Controller, 'add', (_name: string, value: any) => { controller = value; });
+    mock.method(Lampa.Controller, 'collectionFocus', (target: any) => { focused = target; });
+    const navigator = (globalThis as any).Navigator;
+    navigator.canmove = () => false;
+    component.start();
+    const torrents: Torrent[] = Array.from({ length: 12 }, (_, index) => ({
+      files: [], hash: `torrent-${index}`, name: `Show ${index}`, retention: 'persisted', storage: 'memory', total_size: 1,
+    }));
+    component.renderTorrents(torrents, instance);
+    const grid = (component as any).contentGrid[0];
+    const button = (component as any).toolbar.find('.torst-library-up-next')[0];
+    for (const card of grid.children.slice(0, 6)) {
+      focused = card;
+      card.wrapper.events['hover:focus']({ currentTarget: card });
+      controller.up();
+      assert.equal(focused, button);
+      assert.equal(activeController, 'content');
+    }
+    controller.up();
+    assert.equal(activeController, 'head');
+    navigator.canmove = () => true;
+    const move = mock.method(navigator, 'move');
+    focused = grid.children[9];
+    controller.up();
+    assert.deepEqual(move.mock.calls[0].arguments, ['up']);
+  });
+
   it('keeps the Up Next control when the grid is rebuilt', () => {
     const root: any = component.render();
     const toolbar = root[0].children[0];

@@ -207,6 +207,55 @@ describe('Up Next view', () => {
     assert.equal(menu.title, getTestTranslation('torst_up_next_title'));
   });
 
+  it('refreshes a series after a late save, even when the previous list request is still running', async () => {
+    let notify!: Parameters<typeof PlaybackProgress.onFileSaved>[0];
+    const unsubscribe = mock.fn();
+    mock.method(PlaybackProgress, 'onFileSaved', (listener: typeof notify) => { notify = listener; return unsubscribe; });
+    await open();
+    action('play');
+    await flush();
+    let finish!: (entries: UpNextEntry[]) => void;
+    const next = { ...entry, file: torrent.files[1], progress: null, reason: 'next_episode' };
+    let reads = 0;
+    mock.method(TorstApi, 'getUpNext', async () => ++reads === 1 ? new Promise<UpNextEntry[]>(resolve => { finish = resolve; }) : [next]);
+    exit();
+    await flush();
+    notify(instance, 'prf_one');
+    finish([entry]);
+    await flush();
+    assert.equal(reads, 2);
+    assert.equal(rows()[0].find('.torst-up-next__file').textValue, 'Show.S01E02.mkv');
+    notify(instance, 'prf_two');
+    await flush();
+    assert.equal(reads, 2);
+    notify(instance, 'prf_one');
+    await flush();
+    assert.equal(reads, 3);
+    menu.onBack();
+    assert.equal(unsubscribe.mock.callCount(), 1);
+    notify(instance, 'prf_one');
+    await flush();
+    assert.equal(reads, 3);
+  });
+
+  it('keeps the focused control by entry ID when a late save reorders the list', async () => {
+    const other = { ...entry, id: 'upn_other' };
+    let notify!: Parameters<typeof PlaybackProgress.onFileSaved>[0];
+    mock.method(PlaybackProgress, 'onFileSaved', (listener: typeof notify) => { notify = listener; return () => {}; });
+    const focus = mock.method(Lampa.Controller, 'collectionFocus');
+    mock.method(TorstApi, 'getUpNext', async () => [entry, other]);
+    await open();
+    mock.method(TorstApi, 'getUpNext', async () => [other, entry]);
+    notify(instance, 'prf_one');
+    rows()[1].find('.torst-up-next__dismiss').events['hover:focus']();
+    await flush();
+    assert.equal(focus.mock.calls[1].arguments[0], rows()[0].find('.torst-up-next__dismiss')[0]);
+    menu.html.find('.torst-up-next__back').events['hover:focus']();
+    notify(instance, 'prf_one');
+    await flush();
+    assert.equal(focus.mock.calls[2].arguments[0], menu.html.find('.torst-up-next__back')[0]);
+  });
+
   it('labels the icon-only remove control for assistive technology and pointer users', async () => {
     await open();
     const row = rows()[0];
