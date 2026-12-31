@@ -392,13 +392,6 @@ export async function playTorrentFile(
     mappedPlaylist.push(playerItem);
   }
 
-  playerItem.continue_play = true;
-  playerItem.torrent = true;
-  for (const item of mappedPlaylist) {
-    item.continue_play = true;
-    item.torrent = true;
-  }
-
   if (historyCard.id !== undefined && typeof Lampa !== 'undefined' && typeof Lampa.Favorite?.add === 'function') {
     Lampa.Favorite.add('history', historyCard, 100);
   }
@@ -411,7 +404,7 @@ export async function playTorrentFile(
   };
   if (typeof Lampa !== 'undefined' && Lampa.Player && typeof Lampa.Player.playlist === 'function') {
     initPlayerPlaylist();
-    rememberPlayerPlaylist(mappedPlaylist, switchLoaders, refreshProgress);
+    rememberPlayerPlaylist(mappedPlaylist, instanceUrl, switchLoaders, refreshProgress);
     Lampa.Player.playlist(mappedPlaylist);
   }
   const handleExternalReturn = () => {
@@ -420,7 +413,7 @@ export async function playTorrentFile(
   };
   ExternalProgress.arm(instance, mappedPlaylist, () => PlaybackRecovery.cancel(), handleExternalReturn);
   PlaybackRecovery.arm(instance, torrentHash, mappedPlaylist, recoverySource, historyCard, returnController, recoveredItem => {
-    rememberPlayerPlaylist(mappedPlaylist, switchLoaders, refreshProgress);
+    rememberPlayerPlaylist(mappedPlaylist, instanceUrl, switchLoaders, refreshProgress);
     Lampa.Player.playlist(mappedPlaylist);
     ExternalProgress.arm(instance, mappedPlaylist, () => PlaybackRecovery.cancel(), handleExternalReturn);
     PlaybackFocus.rearm(mappedPlaylist, () => { Lampa.Controller.toggle(returnController); });

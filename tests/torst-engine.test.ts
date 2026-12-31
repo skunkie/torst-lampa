@@ -12,7 +12,7 @@ import { resolveFileInfo, sortTorrentFiles } from '../src/engine/file-parser';
 import { resolveMovieContext, resolvePosterUrl } from '../src/engine/media-context';
 import { PlaybackRecovery } from '../src/engine/playback-recovery';
 import { displayFileList, playTorrentFile } from '../src/engine/playback-session';
-import { initPlayerPlaylist, resetPlayerPlaylistForTesting } from '../src/engine/player-playlist';
+import { resetPlayerPlaylistForTesting } from '../src/engine/player-playlist';
 import { TorstEngine } from '../src/engine/torst-engine';
 import { InstanceManager } from '../src/instances/instance-manager';
 import type { Torrent, TorrentAdd, TorstInstance } from '../src/types/torst';
@@ -22,20 +22,23 @@ import {
   PLAYBACK_MODE_STORAGE_KEY,
   TORST_ENABLED_STORAGE_KEY,
 } from '../src/ui/settings';
+import { captureGlobals } from './support/globals';
 import { createTestLanguage, getTestTranslation } from './support/translations';
 
 describe('TorstEngine', () => {
-  const originalFetch = globalThis.fetch;
+  const restoreGlobals = captureGlobals('$', 'fetch', 'Lampa');
   const storageMap = new Map<string, any>();
   let lastSelectShow: any = null;
   let lastNoty: string | null = null;
 
-  beforeEach(() => {
+  // Test overrides are restored in afterEach, before Node removes these fixture mocks.
+  beforeEach(context => {
+    assert.ok('mock' in context);
     PlaybackRecovery.resetForTesting();
     TorstEngine.resetForTesting();
-    mock.method(TorstApi, 'captureTorrentRecovery', async () => { throw new Error('Not captured in this fixture'); });
-    mock.method(PreloadModal, 'waitUntilReady', async () => true);
-    mock.method(TorstApi, 'getStreamUrl', async (instance: TorstInstance, hash: string, file: { index?: number }) =>
+    context.mock.method(TorstApi, 'captureTorrentRecovery', async () => { throw new Error('Not captured in this fixture'); });
+    context.mock.method(PreloadModal, 'waitUntilReady', async () => true);
+    context.mock.method(TorstApi, 'getStreamUrl', async (instance: TorstInstance, hash: string, file: { index?: number }) =>
       instance.url + '/api/v1/torrents/' + hash + '/files/' + (file.index ?? 0) + '/content');
     storageMap.clear();
     lastSelectShow = null;
@@ -80,10 +83,10 @@ describe('TorstEngine', () => {
 
   afterEach(() => {
     TorstApi.resetForTesting();
-    mock.restoreAll();
-    globalThis.fetch = originalFetch;
+    mock.reset();
     PlaybackRecovery.resetForTesting();
     TorstEngine.resetForTesting();
+    restoreGlobals();
   });
 
   it('reports enabled status based on storage', () => {
@@ -564,55 +567,10 @@ describe('TorstEngine', () => {
       assert.equal(played.file_index, fileIndex);
       assert.equal(played.url, 'http://127.0.0.1/stream');
       assert.equal(handedPlaylist.length, variant === 'implicit-indices' ? 2 : playlist.length + 1);
-      assert.ok(handedPlaylist.every(item => item.continue_play === true && item.torrent === true));
+      assert.ok(handedPlaylist.every(item => item.torrent_hash === 'hash' && !('continue_play' in item) && !('torrent' in item)));
       assert.doesNotThrow(() => JSON.stringify(played));
     });
   }
-
-  it('tags player item and playlist with continue_play and torrent for native ad exemption', async () => {
-    const testHash = '5555555555555555555555555555555555555555';
-    let playedItem: any = null;
-    let playedPlaylist: any[] = [];
-    const callOrder: string[] = [];
-
-    (globalThis as any).Lampa.Loading = {
-      setProgress: () => {},
-      start: () => {},
-      stop: () => {},
-    };
-    (globalThis as any).Lampa.Player = {
-      callback: () => {},
-      play: (item: any) => {
-        callOrder.push('play');
-        playedItem = item;
-      },
-      playlist: (items: any[]) => {
-        callOrder.push('playlist');
-        playedPlaylist = items;
-      },
-    };
-
-    mock.method(InstanceManager, 'getBestInstance', async () => InstanceManager.getInstances()[0]);
-    mock.method(TorstApi, 'addTorrent', async () => ({
-      files: [{ length: 5000, name: 'video.mkv', path: 'video.mkv' }],
-      hash: testHash,
-      name: 'Sintel',
-      retention: 'temporary' as const, storage: 'memory',
-      total_size: 5000,
-    }));
-
-    await TorstEngine.startPlayback({
-      MagnetUri: `magnet:?xt=urn:btih:${testHash}&dn=Video`,
-      Title: 'Video',
-    });
-
-    assert.ok(playedItem);
-    assert.equal(playedItem.continue_play, true);
-    assert.equal(playedItem.torrent, true);
-    assert.ok(playedPlaylist.every(item => item.continue_play === true && item.torrent === true));
-    assert.deepEqual(callOrder, ['playlist', 'play']);
-    assert.doesNotThrow(() => JSON.stringify(playedItem), 'played item must not be circular');
-  });
 
   it('saves played torrent to Lampa.Favorite history and emits onenter event with movie context', async () => {
     let favoriteCard: any = null;
@@ -750,42 +708,6 @@ describe('TorstEngine', () => {
     assert.deepEqual(storageMap.get('online_watched_last'), {
       'Original Show': { balanser_name: 'Torrent', episode: 5, season: 1, voice_name: 'Dub' },
     });
-  });
-
-  it('keeps the next episode recognized as continuing the playlist when Lampa switches episodes', async () => {
-
-    const createListeners: Array<(event: any) => void> = [];
-    let lampaPlaylist: any[] = [];
-    let handedPlaylist: any[] = [];
-    (globalThis as any).Lampa.Favorite = { add: () => {} };
-    (globalThis as any).Lampa.Player = {
-      callback: () => {},
-      listener: { follow: (name: string, listener: any) => { if (name === 'create') createListeners.push(listener); } },
-      play: () => {},
-      playlist: (items: any[]) => { handedPlaylist = items; lampaPlaylist = items; },
-    };
-    (globalThis as any).Lampa.PlayerPlaylist = { get: () => lampaPlaylist, set: (items: any[]) => { lampaPlaylist = items; } };
-    resetPlayerPlaylistForTesting();
-    initPlayerPlaylist();
-
-    const playlist = [
-      { file_index: 0, path: 'Show/e01.mkv', title: 'e01.mkv' },
-      { file_index: 1, path: 'Show/e02.mkv', title: 'e02.mkv' },
-    ];
-    await playTorrentFile(
-      { authType: 'none', id: 'test', name: 'Test', url: 'http://localhost:8080' },
-      'hash', 0, playlist[0], playlist, { id: 7, name: 'Show', original_name: 'Show' }
-    );
-
-    // Lampa's switch to the next episode: the player is torn down, emptying its playlist,
-    // and the next item is announced before the preroll check looks at that playlist.
-    lampaPlaylist = [];
-    const nextEpisode = handedPlaylist[1];
-    createListeners.forEach(listener => listener({ abort: () => {}, data: nextEpisode }));
-
-    assert.ok(nextEpisode.continue_play);
-    assert.ok(lampaPlaylist.includes(nextEpisode));
-    resetPlayerPlaylistForTesting();
   });
 
   it('unwraps nested movie and card contexts and resolves from activity stack', () => {
@@ -1757,6 +1679,7 @@ describe('TorstEngine', () => {
 });
 
 describe('Torst playback orchestration', () => {
+  const restoreGlobals = captureGlobals('Lampa', 'window');
   const hash = 'a'.repeat(40);
   const instance: TorstInstance = { authType: 'none', id: 'main', name: 'Main', url: 'http://main.test:8080' };
   const torrent: Torrent = {
@@ -1775,7 +1698,9 @@ describe('Torst playback orchestration', () => {
   let cancel: () => void;
   let notices: string[];
 
-  beforeEach(() => {
+  // Test overrides are restored in afterEach, before Node removes these fixture mocks.
+  beforeEach(context => {
+    assert.ok('mock' in context);
     storage = new Map();
     played = undefined;
     playlist = [];
@@ -1800,18 +1725,25 @@ describe('Torst playback orchestration', () => {
         field: (key: string) => storage.get(key),
         get: (key: string, fallback: unknown) => storage.get(key) ?? fallback,
         set: (key: string, value: unknown) => storage.set(key, value),
+        value: (key: string) => {
+          const value = storage.get(key) ?? '';
+          return typeof value === 'string' ? value : JSON.stringify(value);
+        },
       },
       Utils: { bytesToSize: (bytes: number) => `${bytes} B`, clearHtmlTags: (value: string) => value, hash: (value: string) => value },
     };
-    mock.method(InstanceManager, 'getBestInstance', async () => instance);
-    mock.method(InstanceManager, 'failover', async () => null);
-    mock.method(TorstApi, 'getStreamUrl', async () => `${instance.url}/api/v1/torrents/trr_test/files/fil_test/content`);
-    mock.method(PreloadModal, 'waitUntilReady', async () => {
+    context.mock.method(InstanceManager, 'getBestInstance', async () => instance);
+    context.mock.method(InstanceManager, 'failover', async () => null);
+    context.mock.method(TorstApi, 'getStreamUrl', async () => `${instance.url}/api/v1/torrents/trr_test/files/fil_test/content`);
+    context.mock.method(PreloadModal, 'waitUntilReady', async () => {
       assert.equal(isLoading, false, 'the metadata loading screen must be stopped before buffering');
       return true;
     });
   });
-  afterEach(() => { mock.restoreAll(); });
+  afterEach(() => {
+    mock.reset();
+    restoreGlobals();
+  });
 
   it('saves a magnet with title and poster through the Torst client', async () => {
     const add = mock.method(TorstApi, 'addTorrent', async (_instance: TorstInstance, request: TorrentAdd) => {
@@ -1869,9 +1801,51 @@ describe('Torst playback orchestration', () => {
     await TorstEngine.startPlayback({ MagnetUri: `magnet:?xt=urn:btih:${hash}`, Title: 'Sintel' });
     assert.equal(add.mock.callCount(), 1);
     assert.ok(playlist.includes(played));
-    assert.equal(played.continue_play, true);
-    assert.equal(played.torrent, true);
+    assert.equal(played.torrent_hash, hash);
     assert.doesNotThrow(() => JSON.stringify(played));
+  });
+
+  it('identifies the serving instance after automatic failover before Lampa checks the stream', async () => {
+    const fallback = { ...instance, id: 'backup', url: 'https://backup.test:9443/torst/' };
+    const base = 'https://backup.test:9443/torst';
+    const original = 'http://custom.test';
+    storage.set('torrent_server_other', original);
+    const listeners = new Map<string, Array<(event: any) => void>>();
+    const send = (name: string, event: unknown) => listeners.get(name)?.forEach(listener => listener(event));
+    const player = (globalThis as any).Lampa.Player;
+    player.listener = {
+      follow: (name: string, callback: (event: any) => void) => listeners.set(name, [...(listeners.get(name) || []), callback]),
+    };
+    player.play = (item: LampaPlayerItem) => {
+      send('create', { data: item });
+      assert.equal(storage.get('torrent_server_other'), base);
+      assert.equal(item.torrent_hash, hash);
+      assert.ok(String(item.url).startsWith(base + '/'));
+      played = item;
+    };
+    mock.method(InstanceManager, 'failover', async () => fallback);
+    mock.method(TorstApi, 'addTorrent', async (target: TorstInstance) => {
+      if (target.id === instance.id) throw new NetworkError('Unavailable');
+      return torrent;
+    });
+    mock.method(TorstApi, 'getStreamUrl', async (target: TorstInstance) =>
+      target.url + 'api/v1/torrents/trr_test/files/fil_test/content?token=secret');
+    (globalThis as any).window = {
+      localStorage: {
+        getItem: (name: string) => storage.get(name) ?? null,
+        removeItem: (name: string) => storage.delete(name),
+        setItem: (name: string, value: string) => storage.set(name, value),
+      },
+    };
+    resetPlayerPlaylistForTesting();
+    try {
+      await TorstEngine.startPlayback({ MagnetUri: `magnet:?xt=urn:btih:${hash}` });
+      assert.ok(played);
+      send('destroy', {});
+      assert.equal(storage.get('torrent_server_other'), original);
+    } finally {
+      resetPlayerPlaylistForTesting();
+    }
   });
 
   it('uploads persistent torrent links once and passes storage and title', async () => {

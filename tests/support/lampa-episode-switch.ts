@@ -12,6 +12,7 @@ const lampaSource = process.env.TORST_TEST_LAMPA_SOURCE;
 
 export function installEpisodeSwitch(lampa: any, playerEvent: (name: string, data: unknown) => void) {
   let playlist: LampaPlayerItem[] = [];
+  let switchingPlaylist: LampaPlayerItem[] | undefined;
   let current: LampaPlayerItem | undefined;
   let external = false;
   let waitingForUrl = false;
@@ -22,7 +23,8 @@ export function installEpisodeSwitch(lampa: any, playerEvent: (name: string, dat
     let aborted = false;
     playerEvent('create', { abort: () => { aborted = true; }, data: item });
     if (aborted) return;
-    assert.ok(playlist.includes(item), 'the active item must be in Lampa’s playlist before launch');
+    // During a native switch Lampa restores the outgoing playlist after play().
+    assert.ok((switchingPlaylist ?? playlist).includes(item), 'The played item must belong to the playlist');
     assert.equal(typeof item.url, 'string');
     launches.push(item);
     if (external) playerEvent('external', item);
@@ -34,7 +36,10 @@ export function installEpisodeSwitch(lampa: any, playerEvent: (name: string, dat
       follow: (_name: string, listener: (event: { item: LampaPlayerItem }) => void) => { select = listener; },
       send: (_name: string, event: { item: LampaPlayerItem }) => select(event),
     },
-    set: (items: LampaPlayerItem[]) => { playlist = items; },
+    set: (items: LampaPlayerItem[]) => {
+      switchingPlaylist = undefined;
+      playlist = items;
+    },
   };
   const Video = {
     saveParams: () => videoParams,
@@ -50,6 +55,7 @@ export function installEpisodeSwitch(lampa: any, playerEvent: (name: string, dat
     destroyTimeline(current);
     current = undefined;
     loading = false;
+    switchingPlaylist = playlist;
     playlist = [];
     waitingForUrl = false;
     videoParams = { track: 0 };

@@ -9,7 +9,8 @@ interface LampaStorage {
     follow(event: string, callback: (event: any) => void): void,
     remove(event: string, callback: (event: any) => void): void
   },
-  set(key: string, value: any, noSync?: boolean): void
+  set(key: string, value: any, noListen?: boolean): void,
+  value(key: string, fallback?: string): string
 }
 
 declare global {
@@ -171,12 +172,10 @@ declare global {
 
   interface LampaPlayerItem extends LampaPlaylistItem {
     card?: LampaMovie,
-    continue_play?: boolean,
     error?: (item: LampaPlayerItem, onRecovered: (url: string) => void) => void,
     first_title?: string,
     movie?: LampaMovie,
     timeline?: unknown,
-    torrent?: boolean,
     url?: string | ((callback?: () => void) => void)
   }
 
@@ -283,6 +282,7 @@ interface LampaModalOptions {
 
 interface LampaModal {
   close(): void,
+  listener?: LampaListener,
   open(options: LampaModalOptions): void,
   update(html: LampaDomElement): void
 }
@@ -441,9 +441,7 @@ interface LampaNamespace {
   },
   Player: LampaPlayer,
   PlayerPlaylist?: {
-    get(): unknown[],
-    listener: LampaListener,
-    set(playlist: unknown[]): void
+    listener: LampaListener
   },
   PlayerVideo?: LampaPlayerVideo,
   Reguest?: any,

@@ -2,13 +2,9 @@
 //
 // SPDX-License-Identifier: MIT
 
-/**
- * Lampa skips its preroll ad for an item that is continuing a playlist, which it recognizes
- * only while that item is in the player's current playlist. Switching episodes inside the
- * player tears the player down first, which empties that playlist, and restores it only after
- * the next episode has passed the ad check. Lampa announces each playback before that check,
- * so the playlist Torst handed over is put back at that point.
- */
+import { initPlayerServer, releasePlayerServer, usePlayerServer } from './player-server';
+
+let playlistServer = '';
 let torstPlaylist: LampaPlayerItem[] = [];
 let isInitialized = false;
 let launchRevision = 0;
@@ -20,8 +16,10 @@ let refreshProgress: ((item: LampaPlayerItem, isCurrent: () => boolean) => Promi
 type PlaylistLoader = (launch?: () => void) => void;
 
 export function rememberPlayerPlaylist(
-  playlist: LampaPlayerItem[], loaders = new Map<LampaPlayerItem, PlaylistLoader>(), refresh?: typeof refreshProgress
+  playlist: LampaPlayerItem[], instanceUrl: string, loaders = new Map<LampaPlayerItem, PlaylistLoader>(), refresh?: typeof refreshProgress
 ): void {
+  // Match the URL serialization used for every stream, including explicit default ports.
+  playlistServer = new URL(instanceUrl).href.replace(/\/+$/, '');
   torstPlaylist = playlist;
   switchLoaders = loaders;
   refreshProgress = refresh;
@@ -47,6 +45,7 @@ export function createPlaylistLoader(item: LampaPlayerItem, load: (isCurrent: ()
 export function initPlayerPlaylist(): void {
   if (isInitialized || typeof Lampa === 'undefined' || !Lampa.Player?.listener) return;
   isInitialized = true;
+  initPlayerServer();
 
   const selection = Lampa.PlayerPlaylist?.listener;
   if (selection) {
@@ -72,6 +71,7 @@ export function initPlayerPlaylist(): void {
   Lampa.Player.listener.follow('create', (event: { abort?: () => void, data?: unknown }) => {
     const revision = ++launchRevision;
     const item = event?.data as LampaPlayerItem | undefined;
+    releasePlayerServer();
     if (!item || !torstPlaylist.includes(item)) return;
 
     // Lampa has now torn down the outgoing player and queued its final report.
@@ -84,13 +84,13 @@ export function initPlayerPlaylist(): void {
       return;
     }
 
-    const playerPlaylist = Lampa.PlayerPlaylist;
-    if (!playerPlaylist || playerPlaylist.get().length > 0) return;
-    playerPlaylist.set(torstPlaylist);
+    usePlayerServer(item, playlistServer);
   });
 }
 
 export function resetPlayerPlaylistForTesting(): void {
+  playlistServer = '';
+  releasePlayerServer();
   torstPlaylist = [];
   isInitialized = false;
   launchRevision++;

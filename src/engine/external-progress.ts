@@ -68,8 +68,13 @@ export class ExternalProgress {
   ): Promise<{ url: string, viewing?: FileViewing }> {
     const original = { ...instance };
     const isUnchanged = () => instance.url === original.url && instance.authType === original.authType && instance.password === original.password;
-    const url = options?.recoveredUrl || await TorstApi.getStreamUrl(instance, hash, identifier);
+    const stream = options?.recoveredUrl || await TorstApi.getStreamUrl(instance, hash, identifier);
     if (!isUnchanged()) throw new Error('Instance settings changed during playback');
+    // Lampa compares the literal server prefix. In-place recovery replaces the
+    // URL without another create event, so serialize even untracked streams
+    // the same way as recovered streams (including removal of default ports).
+    const contentUrl = new URL(stream);
+    const url = contentUrl.href;
     if (!identifier.fileId || !Lampa.Player?.listener) return { url };
     let viewing: FileViewing | undefined;
     let hasTimedOut = false;
@@ -106,7 +111,6 @@ export class ExternalProgress {
     }
     if (!viewing || typeof viewing.id !== 'string' || !viewing.id
       || typeof viewing.links?.self !== 'string' || !viewing.links.self.startsWith('/api/v1/')) return { url };
-    const contentUrl = new URL(url);
     contentUrl.searchParams.set('viewing_id', viewing.id);
     return { url: contentUrl.toString(), viewing };
   }

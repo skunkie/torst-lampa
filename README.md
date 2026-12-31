@@ -81,7 +81,7 @@ In Lampa, open **Settings** &rarr; **Torst**:
 
 | Setting | Description | Default |
 |---|---|---|
-| **Enable Torst** | Toggle Torst for torrent playback and search. Videos played through Torst skip Lampa's pre-roll ad | `Enabled` |
+| **Enable Torst** | Use Torst for torrent playback and search | `Enabled` |
 | **Torst Library in Global Search** | Include saved torrents from the active instance in Lampa global search | `Disabled` |
 | **Instance Selection** | `Auto (Lowest Latency)` or `Manual Selection` | `Auto (Lowest Latency)` |
 | **Manage Instance Pool** | Add/edit instances, configure credentials, test latency, select active instance | Action menu |
@@ -117,8 +117,9 @@ Library reads use Lampa's native transport when available. The plugin revalidate
 
 ## Host App Integration
 
-To ensure a smooth, uninterrupted streaming experience on Smart TVs:
-- **Pre-Roll Suppression**: Every player item and playlist entry handed to `Lampa.Player` is tagged `continue_play: true`, and the playlist is handed over before playback starts. Lampa skips its VAST preroll ad for an item marked this way while that item is in the player's current playlist. Switching episodes empties that playlist, so Torst puts it back before the next episode's ad check. Items are also tagged `torrent: true`, which only marks them as torrent playback.
+Lampa skips the pre-roll ad when it recognizes a torrent by its hash and server address. During playback, Torst temporarily sets “Other torrent server” to the address of the instance serving the video, including after automatic failover. If Torst cannot save the previous setting, it leaves the address unchanged and Lampa may show an ad.
+
+Torst restores the previous address when you cancel playback, close the built-in player, or launch an external player. It preserves any edits made during playback. If restoration fails or Lampa exits unexpectedly, Torst tries again the next time Lampa starts.
 
 ## Development & Build
 

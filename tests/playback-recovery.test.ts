@@ -16,6 +16,8 @@ import { resetPlayerPlaylistForTesting } from '../src/engine/player-playlist';
 import { InstanceManager } from '../src/instances/instance-manager';
 import { FileViewing, Torrent, TorrentRecoverySource, TorstInstance } from '../src/types/torst';
 import { PreloadModal } from '../src/ui/preload-modal';
+import { captureGlobals } from './support/globals';
+import { installPlayerStorage } from './support/player-storage';
 import { createTestLanguage, getTestTranslation } from './support/translations';
 
 const hash = 'a'.repeat(40);
@@ -35,9 +37,7 @@ function createListenerHub() {
 }
 
 describe('playback restart recovery', () => {
-  const originalLampa = (globalThis as any).Lampa;
-  const originalWindow = (globalThis as any).window;
-  const originalDocument = (globalThis as any).document;
+  const restoreGlobals = captureGlobals('document', 'Lampa', 'window');
   let instance: TorstInstance;
   let instances: TorstInstance[];
   let activity: object;
@@ -58,7 +58,9 @@ describe('playback restart recovery', () => {
   let controller: string;
   let closes: number;
 
-  beforeEach(() => {
+  // Test overrides are restored in afterEach, before Node removes these fixture mocks.
+  beforeEach(context => {
+    assert.ok('mock' in context);
     mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1000 });
     instance = { authType: 'none', id: 'one', name: 'One', profileId: 'prf_one', url: 'http://torst.test' };
     instances = [instance];
@@ -95,15 +97,15 @@ describe('playback restart recovery', () => {
       Select: { show: (options: unknown) => { menu = options; } },
       Timeline: { update: () => {} },
     };
-    mock.method(InstanceManager, 'getInstances', () => instances);
-    mock.method(TorstApi, 'captureTorrentRecovery', async () => ({ ...source, torrent: { ...source.torrent } }));
-    mock.method(TorstApi, 'getFileViewing', async () => { if (hasRestarted) throw new TorstApiError('Viewing expired', 404); return oldViewing; });
-    mock.method(TorstApi, 'checkHealth', async () => ({ isOk: true, latencyMs: 1 }));
-    mock.method(TorstApi, 'recoverTorrent', async () => ({ ...torrent, files: [...torrent.files] }));
-    mock.method(TorstApi, 'getRecoveredStreamUrl', async () => 'http://torst.test/api/v1/torrents/trr_new/files/fil_one/content?token=fresh');
-    mock.method(TorstApi, 'createFileViewing', async () => freshViewing);
-    mock.method(TorstApi, 'deleteFileViewing', async () => {});
-    mock.method(PreloadModal, 'waitUntilReady', async () => { assert.equal(isLoading, false); return true; });
+    context.mock.method(InstanceManager, 'getInstances', () => instances);
+    context.mock.method(TorstApi, 'captureTorrentRecovery', async () => ({ ...source, torrent: { ...source.torrent } }));
+    context.mock.method(TorstApi, 'getFileViewing', async () => { if (hasRestarted) throw new TorstApiError('Viewing expired', 404); return oldViewing; });
+    context.mock.method(TorstApi, 'checkHealth', async () => ({ isOk: true, latencyMs: 1 }));
+    context.mock.method(TorstApi, 'recoverTorrent', async () => ({ ...torrent, files: [...torrent.files] }));
+    context.mock.method(TorstApi, 'getRecoveredStreamUrl', async () => 'http://torst.test/api/v1/torrents/trr_new/files/fil_one/content?token=fresh');
+    context.mock.method(TorstApi, 'createFileViewing', async () => freshViewing);
+    context.mock.method(TorstApi, 'deleteFileViewing', async () => {});
+    context.mock.method(PreloadModal, 'waitUntilReady', async () => { assert.equal(isLoading, false); return true; });
   });
   afterEach(() => {
     PlaybackFocus.resetForTesting();
@@ -111,11 +113,8 @@ describe('playback restart recovery', () => {
     resetPlayerPlaylistForTesting();
     PlaybackRecovery.resetForTesting();
     ExternalProgress.resetForTesting();
-    mock.timers.reset();
-    mock.restoreAll();
-    (globalThis as any).Lampa = originalLampa;
-    (globalThis as any).window = originalWindow;
-    (globalThis as any).document = originalDocument;
+    mock.reset();
+    restoreGlobals();
   });
 
   const arm = (isExternal = false) => {
@@ -162,6 +161,52 @@ describe('playback restart recovery', () => {
     assert.deepEqual(seeks, [145]);
     assert.equal(isLoading, false);
   });
+
+  for (const base of ['https://torst.test:443/proxy', 'http://torst.test:80']) {
+    it(`keeps the server address matched during in-place recovery from an untracked stream at ${base}`, async () => {
+      delete instance.profileId;
+      instance.url = base;
+      const key = 'torrent_server_other';
+      const previous = 'http://custom.test';
+      const storage = installPlayerStorage(browser, previous);
+      const lampa = (globalThis as any).Lampa;
+      lampa.Utils = { hash: (text: string) => text };
+      lampa.Timeline.view = () => item.timeline;
+      lampa.Player.playlist = () => {};
+      lampa.Player.callback = () => {};
+      let played!: LampaPlayerItem;
+      let plays = 0;
+      lampa.Player.play = (current: LampaPlayerItem) => {
+        plays++;
+        played = current;
+        player.emit('create', { data: current });
+        player.emit('start', current);
+      };
+      const path = '/api/v1/torrents/trr_old/files/fil_one/content';
+      mock.method(TorstApi, 'getStreamUrl', async () => base + path + '?token=old');
+      mock.method(TorstApi, 'getRecoveredStreamUrl', async () => new URL(base + path.replace('trr_old', 'trr_new') + '?token=fresh').href);
+      mock.method(TorstApi, 'getTorrent', async () => { throw new TorstApiError('Missing', 404); });
+      let attempts = 0;
+      mock.method(TorstApi, 'createFileViewing', async () => {
+        if (++attempts === 1) throw new Error('Viewing unavailable');
+        return freshViewing;
+      });
+      assert.equal(await playTorrentFile(instance, hash, 0, item, [item], { title: 'Sintel' }), true);
+      const server = storage.get(key)!;
+      assert.ok(String(played.url).startsWith(server + '/api/v1/'));
+      assert.equal(new URL(String(played.url)).searchParams.get('token'), 'old');
+      played.error!(played, url => resumed.push(url));
+      await settle();
+      assert.equal(plays, 1);
+      assert.deepEqual(resumed, [played.url]);
+      assert.equal(storage.get(key), server);
+      assert.ok(resumed[0].startsWith(server + '/api/v1/torrents/trr_new/'));
+      assert.equal(new URL(resumed[0]).searchParams.get('token'), 'fresh');
+      assert.equal(new URL(resumed[0]).searchParams.get('viewing_id'), freshViewing.id);
+      player.emit('destroy');
+      assert.equal(storage.get(key), previous);
+    });
+  }
 
   for (const isExternal of [false, true]) {
     it(`connects recovery to the real ${isExternal ? 'external' : 'internal'} player hand-off`, async () => {

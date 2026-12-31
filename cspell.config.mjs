@@ -26,7 +26,6 @@ export default {
     'longhands',
     'Mbit',
     'metainfo',
-    'preroll',
     'Prowlarr',
     'Sintel',
     'timecode',
